@@ -371,6 +371,7 @@ impl App {
     fn launch(&mut self) {
         let Some(home) = &self.home else { return };
         let script = home.play_script();
+        let (root, config) = (home.root.clone(), home.config_file());
         let source = self.source_tree();
         self.sync_config(true);
         // What the run is given: the toggles, with the saved switches before the extra text.
@@ -380,6 +381,7 @@ impl App {
         // An engine with `victory play`: one job, no script or PowerShell in between.
         if let Some(exe) = self.victory_exe().filter(|exe| runner::knows_play(exe)) {
             let mut run = runner::play_direct(&exe, &given, false);
+            runner::in_home(&mut run, &root, &config);
             if self.lib.on_play == "close" {
                 // The launcher will be gone: no pipes to it, and the log file keeps the output.
                 if !run.args.iter().any(|a| a == "--log") {
@@ -580,7 +582,11 @@ impl App {
             self.toast(Mark::Warn, "This engine has no `victory play`: use Diagnostics, Warm cache.");
             return;
         }
-        self.queue.push_back(runner::play_direct(&exe, &self.lib, true));
+        let mut spec = runner::play_direct(&exe, &self.lib, true);
+        if let Some(home) = &self.home {
+            runner::in_home(&mut spec, &home.root, &home.config_file());
+        }
+        self.queue.push_back(spec);
         self.pump(ctx);
     }
 

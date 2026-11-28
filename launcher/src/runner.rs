@@ -242,6 +242,19 @@ pub fn play_direct(exe: &Path, lib: &Library, prepare_only: bool) -> Spec {
     }
 }
 
+/// A `victory play` job started from the Rox-box folder `root`, as play.cmd
+/// starts its runs, and told the config file `config` (when there is one and
+/// the person set no `VICTORY_CONFIG`): in a source tree `victory.toml` is in
+/// the tree's root, not beside `target\release\victory.exe`, and a run
+/// started beside the exe found none, so the paths it names (the user's patch
+/// file, shader profile, format tables) were left out.
+pub fn in_home(spec: &mut Spec, root: &Path, config: &Path) {
+    spec.cwd = Some(root.to_path_buf());
+    if config.is_file() && std::env::var_os("VICTORY_CONFIG").is_none() && !spec.envs.iter().any(|(k, _)| k == "VICTORY_CONFIG") {
+        spec.envs.push(("VICTORY_CONFIG".to_string(), config.to_string_lossy().into_owned()));
+    }
+}
+
 /// Where a `victory play` job is, from what it printed so far (its own
 /// lines in play.rs: "victory ... preflight", "Shaders: translating",
 /// "Pipelines: warming up", "Starting the title.").
@@ -554,6 +567,23 @@ mod tests {
         let p = play_direct(Path::new(r"C:\Rox-box\victory.exe"), &l, true);
         assert_eq!(p.kind, Kind::Prepare);
         assert!(p.args.ends_with(&["--warm".to_string(), "--prepare-only".to_string()]), "{:?}", p.args);
+    }
+
+    #[test]
+    fn a_play_job_runs_where_its_config_is() {
+        let dir = std::env::temp_dir().join(format!("roxbox-launcher-runner-home-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = dir.join("victory.toml");
+        let mut spec = play_direct(Path::new(r"C:\tree\target\release\victory.exe"), &lib(), false);
+        in_home(&mut spec, &dir, &config);
+        assert_eq!(spec.cwd.as_deref(), Some(dir.as_path()));
+        assert!(!spec.envs.iter().any(|(k, _)| k == "VICTORY_CONFIG"), "no file, nothing named");
+        std::fs::write(&config, "[paths]\n").unwrap();
+        in_home(&mut spec, &dir, &config);
+        if std::env::var_os("VICTORY_CONFIG").is_none() {
+            assert!(spec.envs.contains(&("VICTORY_CONFIG".to_string(), config.to_string_lossy().into_owned())));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
