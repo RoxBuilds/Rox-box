@@ -162,14 +162,32 @@ pub fn play(script: &Path, lib: &Library, source_tree: bool, prepare: bool) -> S
 }
 
 /// Whether the engine at `exe` has `victory play` (a run with no script in
-/// between). Engines before it had only play.ps1; their text lacks the option
-/// that only `victory play` has.
+/// between): `victory play --help` succeeds only where the command exists
+/// (an engine before it says the command is unknown and ends with an
+/// error). Asked once per exe and kept: it takes a few milliseconds.
+///
+/// (A search of the exe's bytes for a line of the command's help missed it:
+/// the help text as compiled differs from the source's comment.)
 pub fn knows_play(exe: &Path) -> bool {
-    std::fs::read(exe).is_ok_and(|bytes| bytes.windows(PLAY_MARK.len()).any(|w| w == PLAY_MARK))
+    use std::sync::Mutex;
+    static KNOWN: Mutex<Vec<(PathBuf, std::time::SystemTime, bool)>> = Mutex::new(Vec::new());
+    let stamp = std::fs::metadata(exe).and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
+    let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, _, answer)) = known.iter().find(|(p, t, _)| p == exe && *t == stamp) {
+        return *answer;
+    }
+    let answer = Command::new(exe)
+        .args(["play", "--help"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()
+        .is_ok_and(|s| s.success());
+    known.retain(|(p, _, _)| p != exe);
+    known.push((exe.to_path_buf(), stamp, answer));
+    answer
 }
-
-/// Text that is in an engine with `victory play` (its `--prepare-only` option's help).
-const PLAY_MARK: &[u8] = b"Prepare only: start nothing.";
 
 /// The `NAME=value;NAME=value` text of a run's switches as pairs (what
 /// play.ps1 does with `-More`), for the run's environment.
@@ -536,6 +554,14 @@ mod tests {
         let p = play_direct(Path::new(r"C:\Rox-box\victory.exe"), &l, true);
         assert_eq!(p.kind, Kind::Prepare);
         assert!(p.args.ends_with(&["--warm".to_string(), "--prepare-only".to_string()]), "{:?}", p.args);
+    }
+
+    #[test]
+    fn a_program_without_victory_play_is_not_taken_for_one() {
+        // A program that does not know the command ends with an error.
+        let cmd = std::path::PathBuf::from(std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into())).join(r"System32\where.exe");
+        assert!(!knows_play(&cmd));
+        assert!(!knows_play(Path::new(r"C:\no such folder\victory.exe")));
     }
 
     #[test]

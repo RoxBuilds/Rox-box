@@ -94,8 +94,15 @@ impl Home {
             Layout::Source if build.is_empty() => {
                 let modified = |b: &&&str| std::fs::metadata(self.victory_of(b)).and_then(|m| m.modified()).ok();
                 let builds = self.builds();
-                let optimised = builds.iter().filter(|b| **b != "debug").max_by_key(modified);
-                optimised.or(builds.first()).map(|b| self.victory_of(b))
+                // `release-dist` is what packaging builds (no symbols, never
+                // warmed here): taken only when nothing else is built, or a
+                // package built after a fresh `release` would be started
+                // instead of it.
+                let optimised = builds.iter().filter(|b| **b != "debug" && **b != "release-dist").max_by_key(modified);
+                optimised
+                    .or_else(|| builds.iter().find(|b| **b == "release-dist"))
+                    .or(builds.first())
+                    .map(|b| self.victory_of(b))
             }
             Layout::Source => Some(self.victory_of(build)).filter(|p| p.is_file()),
         }
@@ -151,6 +158,12 @@ mod tests {
         make("release");
         make("debug");
         assert_eq!(home.victory("").unwrap(), exe("release"), "an older diag and a newer debug lose to release");
+        make("release-dist");
+        assert_eq!(home.victory("").unwrap(), exe("release"), "a package built after it does not take release's place");
+        let _ = std::fs::remove_dir_all(source.join("target"));
+        make("release-dist");
+        make("debug");
+        assert_eq!(home.victory("").unwrap(), exe("release-dist"), "alone, a package's build beats debug");
 
         assert!(Home::at(&scratch("empty")).is_none());
     }

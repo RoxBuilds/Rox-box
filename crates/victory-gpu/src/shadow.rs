@@ -592,9 +592,41 @@ static TOUCHED: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::new());
 /// `shadow`, a copy in the card's memory, is one of [`CARDED`].
 fn carded(shadow: &Arc<Shadow>) {
     if let Some(card) = &shadow.card {
-        let _ = card.me.set(Arc::downgrade(shadow));
+        touch_register(&card.touched, &card.me, Arc::downgrade(shadow), touched_list().then_some(&TOUCHED));
     }
     CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(shadow));
+}
+
+/// A copy's `touched` flag was set (`flag`); with `list` it is told there
+/// once, if it is registered (`me`): only the taker clears the flag, so a
+/// copy is on a list that has not been taken whenever something waits in it.
+fn touch_mark<T>(flag: &std::sync::atomic::AtomicBool, me: &std::sync::OnceLock<std::sync::Weak<T>>, list: Option<&Mutex<Vec<std::sync::Weak<T>>>>) {
+    if !flag.swap(true, Ordering::AcqRel)
+        && let Some(list) = list
+        && let Some(me) = me.get()
+    {
+        list.lock().unwrap_or_else(|e| e.into_inner()).push(me.clone());
+    }
+}
+
+/// A copy is registered as `me`. One touched BEFORE it was registered set
+/// its flag without being told anywhere (it had no `me` yet), and every
+/// later touch found the flag set: it is told now, or its changes never went
+/// to the card (a title's first pictures stayed black). A copy told twice is
+/// taken once: the taker clears the flag the first time.
+fn touch_register<T>(
+    flag: &std::sync::atomic::AtomicBool,
+    me: &std::sync::OnceLock<std::sync::Weak<T>>,
+    weak: std::sync::Weak<T>,
+    list: Option<&Mutex<Vec<std::sync::Weak<T>>>>,
+) {
+    let _ = me.set(weak);
+    if let Some(list) = list
+        && flag.load(Ordering::Acquire)
+        && let Some(me) = me.get()
+    {
+        list.lock().unwrap_or_else(|e| e.into_inner()).push(me.clone());
+    }
 }
 
 /// Whether the copies in the card's memory that changed are told as they
@@ -1534,6 +1566,42 @@ mod relay_tests {
     /// title's changed bytes go into the CPU's side at once and up to the
     /// card with a later send; pieces fetched before that send must not
     /// take the card's older bytes there for something the card wrote.
+    /// A copy touched before it is registered is told when it is registered
+    /// (else its bytes never reached the card: black pictures in a run), a
+    /// copy touched after is told once, and one told twice is taken once.
+    #[test]
+    fn a_copy_touched_before_it_is_registered_is_not_lost() {
+        use super::{touch_mark, touch_register};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex, OnceLock};
+        let list: Mutex<Vec<std::sync::Weak<u32>>> = Mutex::new(Vec::new());
+        let taken = |list: &Mutex<Vec<std::sync::Weak<u32>>>, flag: &AtomicBool| {
+            let all = std::mem::take(&mut *list.lock().unwrap());
+            all.iter().filter_map(std::sync::Weak::upgrade).filter(|_| flag.swap(false, Ordering::AcqRel)).count()
+        };
+        // Touched first, registered after.
+        let (flag, me, copy) = (AtomicBool::new(false), OnceLock::new(), Arc::new(1u32));
+        touch_mark(&flag, &me, Some(&list));
+        assert!(list.lock().unwrap().is_empty(), "not registered yet: nowhere to be told");
+        touch_mark(&flag, &me, Some(&list));
+        touch_register(&flag, &me, Arc::downgrade(&copy), Some(&list));
+        assert_eq!(taken(&list, &flag), 1, "told at registration");
+        // Touched again after being taken: told again, once.
+        touch_mark(&flag, &me, Some(&list));
+        touch_mark(&flag, &me, Some(&list));
+        assert_eq!(list.lock().unwrap().len(), 1);
+        assert_eq!(taken(&list, &flag), 1);
+        // Registered first and never touched: not told.
+        let (flag2, me2, copy2) = (AtomicBool::new(false), OnceLock::new(), Arc::new(2u32));
+        touch_register(&flag2, &me2, Arc::downgrade(&copy2), Some(&list));
+        assert!(list.lock().unwrap().is_empty());
+        // Told twice (a touch racing the registration): taken once.
+        flag2.store(true, Ordering::Release);
+        touch_register(&flag2, &me2, Arc::downgrade(&copy2), Some(&list));
+        list.lock().unwrap().push(me2.get().unwrap().clone());
+        assert_eq!(taken(&list, &flag2), 1);
+    }
+
     #[test]
     fn title_bytes_not_yet_on_the_card_are_not_taken_for_shader_writes() {
         const N: usize = 48;
@@ -5216,14 +5284,9 @@ impl Shadow {
                 _ => dirty.push((from, to)),
             }
         }
-        // (Under the lock: what takes the list sees it or finds it set.)
-        if !card.touched.swap(true, Ordering::AcqRel)
-            && touched_list()
-            && let Some(me) = card.me.get()
-        {
-            // (Told once until it is taken: only `card_dirty` clears it.)
-            TOUCHED.lock().unwrap_or_else(|e| e.into_inner()).push(me.clone());
-        }
+        // (Under the lock: what takes the list sees it or finds it set. Told
+        // once until it is taken: only `card_dirty` clears it.)
+        touch_mark(&card.touched, &card.me, touched_list().then_some(&TOUCHED));
     }
 
     /// Whether shaders were ever declared to write it.

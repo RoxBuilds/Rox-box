@@ -2100,6 +2100,12 @@ fn probe() {
             println!("home: {:?} ({} builds: {:?})", h.layout, h.builds().len(), h.builds());
             println!("play script: {}", h.play_script().is_file());
             println!("victory.exe: {}", h.victory("").is_some_and(|v| v.is_file()));
+            if let Some(exe) = h.victory("").filter(|v| v.is_file()) {
+                println!("engine: {}", exe.display());
+                println!("victory play: {}", runner::knows_play(&exe));
+                let dll = upscaler::find_dll(exe.parent(), None);
+                println!("host upscaler dll beside the engine: {}", dll.map_or_else(|| "none".to_string(), |d| d.display().to_string()));
+            }
             println!("victory.toml: {}", h.config_file().is_file());
             let lib = Library::load(&h.library_file());
             println!("titles: {} (active: {})", lib.titles.len(), lib.active.is_some());
