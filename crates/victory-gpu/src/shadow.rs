@@ -609,6 +609,24 @@ fn touch_mark<T>(flag: &std::sync::atomic::AtomicBool, me: &std::sync::OnceLock<
     }
 }
 
+/// The copies of `carded` still alive stay in it, the rest go; those whose
+/// handle (`handle_of`) was never set (put there other than by [`carded`])
+/// are given it and returned, for what waits in them to be taken.
+fn prune_and_heal<T>(
+    carded: &Mutex<Vec<std::sync::Weak<T>>>,
+    handle_of: impl Fn(&Arc<T>) -> Option<&std::sync::OnceLock<std::sync::Weak<T>>>,
+) -> Vec<Arc<T>> {
+    let mut lost = Vec::new();
+    carded.lock().unwrap_or_else(|e| e.into_inner()).retain(|weak| {
+        let Some(copy) = weak.upgrade() else { return false };
+        if handle_of(&copy).is_some_and(|me| me.set(weak.clone()).is_ok()) {
+            lost.push(copy);
+        }
+        true
+    });
+    lost
+}
+
 /// A copy is registered as `me`. One touched BEFORE it was registered set
 /// its flag without being told anywhere (it had no `me` yet), and every
 /// later touch found the flag set: it is told now, or its changes never went
@@ -990,14 +1008,28 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
         for shadow in touched.iter().filter_map(std::sync::Weak::upgrade) {
             take(shadow, &mut out);
         }
+        // What [`CARDED`] holds of copies gone is let go now and then; and a
+        // copy found there without its own handle (put there other than by
+        // [`carded`]) is never told when it changes: it is given its handle,
+        // what waits in it is taken now, and the log says so once. (Sparse
+        // windows were put there so, and a title's first pictures stayed
+        // black.)
+        static CALLS: AtomicU64 = AtomicU64::new(0);
+        if CALLS.fetch_add(1, Ordering::Relaxed).is_multiple_of(64) {
+            let lost = prune_and_heal(&CARDED, |shadow: &Arc<Shadow>| shadow.card.as_ref().map(|c| &c.me));
+            if !lost.is_empty() {
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| {
+                    tracing::warn!(copies = lost.len(), "copies in the card's memory were not registered to be told of changes: registered now");
+                });
+                for shadow in lost {
+                    take(shadow, &mut out);
+                }
+            }
+        }
         // By the copies' numbers: the order of their making, as near that
         // of [`CARDED`] as threads that make copies at once allow.
         out.sort_unstable_by_key(|(shadow, _)| shadow.id);
-        // What [`CARDED`] holds of copies gone is let go now and then.
-        static CALLS: AtomicU64 = AtomicU64::new(0);
-        if CALLS.fetch_add(1, Ordering::Relaxed).is_multiple_of(64) {
-            CARDED.lock().unwrap_or_else(|e| e.into_inner()).retain(|weak| weak.strong_count() > 0);
-        }
         return out;
     }
     CARDED.lock().unwrap_or_else(|e| e.into_inner()).retain(|weak| {
@@ -1600,6 +1632,31 @@ mod relay_tests {
         touch_register(&flag2, &me2, Arc::downgrade(&copy2), Some(&list));
         list.lock().unwrap().push(me2.get().unwrap().clone());
         assert_eq!(taken(&list, &flag2), 1);
+    }
+
+    /// A copy put among the copies in the card's memory without its handle
+    /// (as sparse windows once were: their changes never reached the card) is
+    /// found, given its handle once and returned; gone copies are let go, and
+    /// registered ones are left as they are.
+    #[test]
+    fn a_copy_registered_without_its_handle_is_found_and_healed() {
+        use super::prune_and_heal;
+        use std::sync::{Arc, Mutex, OnceLock, Weak};
+        struct Copy {
+            me: OnceLock<Weak<Copy>>,
+        }
+        let make = || Arc::new(Copy { me: OnceLock::new() });
+        let (registered, stray, gone) = (make(), make(), make());
+        let _ = registered.me.set(Arc::downgrade(&registered));
+        let carded = Mutex::new(vec![Arc::downgrade(&registered), Arc::downgrade(&stray), Arc::downgrade(&gone)]);
+        drop(gone);
+        let lost = prune_and_heal(&carded, |c: &Arc<Copy>| Some(&c.me));
+        assert_eq!(lost.len(), 1);
+        assert!(Arc::ptr_eq(&lost[0], &stray));
+        assert!(stray.me.get().is_some_and(|w| w.ptr_eq(&Arc::downgrade(&stray))));
+        assert_eq!(carded.lock().unwrap().len(), 2, "the gone copy is let go");
+        // Healed once: not found again.
+        assert!(prune_and_heal(&carded, |c: &Arc<Copy>| Some(&c.me)).is_empty());
     }
 
     #[test]

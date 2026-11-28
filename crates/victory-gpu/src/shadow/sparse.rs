@@ -61,7 +61,7 @@ use windows::core::Interface;
 use windows_sys::Win32::System::Memory as mem;
 
 use super::tilepool::{self, Pool, TILE, Tile};
-use super::{CARD_BYTES, CARDED, Card, Shadow, WINDOW, card_hash_bytes};
+use super::{CARD_BYTES, Card, Shadow, WINDOW, card_hash_bytes};
 
 /// Tiles of a cell.
 const TILES: usize = (WINDOW / TILE) as usize;
@@ -649,7 +649,12 @@ pub(super) fn make(map: &mut std::collections::BTreeMap<(u64, u64), Arc<Shadow>>
     shadow.card = Some(Card::new(None, WINDOW));
     shadow.sparse = Some(Cell::new(rig.zero.is_some()));
     let shadow = Arc::new(shadow);
-    CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&shadow));
+    // Through `carded`, as every copy in the card's memory: it also gives the
+    // card side its own handle, by which a change is told to `card_dirty`
+    // (`VICTORY_CARD_TOUCHED`). Pushed onto `CARDED` alone, a sparse window's
+    // changes were never told, never went to the card, and a title's first
+    // pictures (drawn from its windows) stayed black.
+    super::carded(&shadow);
     CELLS.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&shadow));
     if rig.zero.is_some() {
         PENDING.store(true, Ordering::Release);
