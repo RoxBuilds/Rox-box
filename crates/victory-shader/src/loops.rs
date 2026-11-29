@@ -103,6 +103,27 @@ pub fn poll_heads(p: &Program) -> Vec<usize> {
     heads
 }
 
+/// The heads of the loops whose body tests ray-tracing structure nodes
+/// (an `image_bvh*` instruction): a walk down a structure, which a program
+/// bounds itself (a count of steps it checks), often far past the compute loop
+/// limit. Sorted, without repeats.
+pub fn walk_heads(p: &Program) -> Vec<usize> {
+    let mut heads: Vec<usize> = back_edges(p)
+        .into_iter()
+        .filter(|&(latch, head)| {
+            body(p, head, latch).is_some_and(|blocks| {
+                blocks
+                    .iter()
+                    .any(|&b| p.blocks[b].insts.iter().any(|i| i.name().starts_with("image_bvh")))
+            })
+        })
+        .map(|(_, head)| head)
+        .collect();
+    heads.sort_unstable();
+    heads.dedup();
+    heads
+}
+
 /// [`kind`], and with `all` every poll's reads ([`polled_reads`]; else the
 /// look ends at the first poll).
 fn look(p: &Program, all: bool) -> (LoopKind, Vec<(usize, usize)>) {
@@ -435,6 +456,32 @@ mod tests {
             ENDPGM,
         ];
         assert_eq!(kind_of(&words), LoopKind::Loop);
+    }
+
+    /// Walks a structure: a node test each round, 64 rounds counted in s2.
+    const WALK: &[u32] = &[
+        0xBE82_0380, // s_mov_b32 s2, 0
+        // image_bvh_intersect_ray v[13:16], [v1, v3 .. v12], s[8:11]
+        0xF198_9F07,
+        0x0002_0D01,
+        0x0605_0403,
+        0x0A09_0807,
+        0x0000_0C0B,
+        0xBF8C_3F70, // s_waitcnt vmcnt(0)
+        0x8002_8102, // s_add_u32 s2, s2, 1
+        0xBF0A_C002, // s_cmp_lt_u32 s2, 64
+        0xBF85_FFF7, // s_cbranch_scc1 (back to the node test)
+    ];
+
+    #[test]
+    fn a_loop_that_tests_structure_nodes_is_a_walk() {
+        let heads = |words: &[u32]| {
+            let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            walk_heads(&crate::ir::build(&code, false, 32).expect("builds")).len()
+        };
+        assert_eq!(heads(&[WALK, &[ENDPGM]].concat()), 1);
+        assert_eq!(heads(&[POLL, &[ENDPGM]].concat()), 0);
+        assert_eq!(heads(&[GATHER, &[ENDPGM]].concat()), 0);
     }
 
     #[test]

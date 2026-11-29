@@ -341,6 +341,22 @@ pub fn poll_coherent() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_POLL_COHERENT").is_none_or(|v| v != "0"))
 }
 
+/// The iteration limit of a compute loop that walks a ray-tracing structure
+/// (`crate::loops::walk_heads`: its body tests structure nodes), where every
+/// other compute loop stops at 4,096 rounds. Such a walk is bounded by the
+/// program itself (a count of steps it checks against its own maximum, up to
+/// 65,535 in programs seen); cut at 4,096 a lane's ray ends early and the
+/// result it stores (a reflection, a shadow, a light probe) is wrong.
+/// `VICTORY_WALK_LOOP_LIMIT`: the rounds (decimal or `0x` hex, at least 1);
+/// unset: 65,536 (2^16); `0`: the same 4,096 as other compute loops, as
+/// before. A card that stands still on such loops is bailed out
+/// (`VICTORY_CARD_BAIL`). Ignored where `VICTORY_SHADER_LOOP_LIMIT` names a
+/// limit for every loop. Part of the translation: the shader cache keys on it.
+pub fn walk_loop_limit() -> Option<u32> {
+    static LIMIT: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| parse_poll_loop_limit(std::env::var("VICTORY_WALK_LOOP_LIMIT").ok().as_deref()))
+}
+
 /// The iteration limit of a compute poll loop (`crate::loops::poll_heads`:
 /// it reads one address over and over, stores nothing and leaves on what it
 /// read, as a wait for another group's flag does; with

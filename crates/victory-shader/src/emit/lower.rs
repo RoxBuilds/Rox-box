@@ -463,6 +463,8 @@ struct Lower<'a> {
     /// `crate::loops::waiting_heads`), which have a limit of their own
     /// ([`super::poll_loop_limit`]).
     waiting: HashSet<usize>,
+    /// Heads of loops that walk ray-tracing structures (`VICTORY_WALK_LOOP_LIMIT`).
+    walking: HashSet<usize>,
     /// The count and the limit [`Lower::count_iteration`] made last.
     last_count: Option<(V, V)>,
     /// Whether the host's bail word was set as the program started
@@ -2611,6 +2613,7 @@ impl<'a> Lower<'a> {
             counters: HashMap::new(),
             abort: None,
             waiting: HashSet::new(),
+            walking: HashSet::new(),
             last_count: None,
             bail: None,
             waits: Default::default(),
@@ -3249,6 +3252,9 @@ impl<'a> Lower<'a> {
                 crate::loops::poll_heads(self.x.p)
             };
             self.waiting = heads.into_iter().collect();
+        }
+        if self.compute_program() && super::walk_loop_limit().is_some() {
+            self.walking = crate::loops::walk_heads(self.x.p).into_iter().collect();
         }
         let order = crate::ir::reverse_postorder(&p.blocks);
         for (n, &b) in order.iter().enumerate() {
@@ -13903,6 +13909,7 @@ impl<'a> Lower<'a> {
             LOOP_LIMIT if self.s.pixel => 1 << 7,
             LOOP_LIMIT if self.s.mesh.is_some() || self.s.threads.is_none() => 1 << 8,
             LOOP_LIMIT if self.waiting.contains(&to) => super::poll_loop_limit().unwrap_or(1 << 12),
+            LOOP_LIMIT if self.walking.contains(&to) => super::walk_loop_limit().unwrap_or(1 << 12),
             LOOP_LIMIT => 1 << 12,
             named => named,
         };

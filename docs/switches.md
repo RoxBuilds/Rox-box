@@ -4,7 +4,7 @@ Every `VICTORY_*` environment variable the source reads. This file is generated 
 
 To add a switch, write it in the code (`switch::on`, `toggled!` or a value read), describe it in a comment directly above the read, and run `cargo xtask switches`. `cargo xtask switches --check` (and `cargo test`) fail when this file is stale. `scripts\play.ps1` clears every other `VICTORY_*` variable; see [ARCHITECTURE.md](../ARCHITECTURE.md#configuration-and-switches).
 
-532 switches: 9 paths, 23 in `victory`, 6 in `victory-core`, 1 in `victory-formats`, 402 in `victory-gpu`, 34 in `victory-hle`, 9 in `victory-loader`, 48 in `victory-shader`.
+533 switches: 9 paths, 23 in `victory`, 6 in `victory-core`, 1 in `victory-formats`, 402 in `victory-gpu`, 34 in `victory-hle`, 9 in `victory-loader`, 49 in `victory-shader`.
 
 How to read the tables:
 
@@ -563,6 +563,7 @@ Folders and files, also settable under `[paths]` in `victory.toml` (the environm
 | `VICTORY_TABLE_VIEW_KINDS` | value<br>shader cache key |  |  | `crates/victory-shader/src/emit/mod.rs` |
 | `VICTORY_THREAD_TICKET` | value<br>shader cache key |  | Whether programs with console lanes in groups of several host waves take their console threads from a group counter (`ticket`, as `halves` programs do). A host need not give a host wave a wave-aligned run of flat thread ids (some fill 2-D groups from 16 x 2 tiles), so the first flat id of a wave rounded down to the wave size gave two waves of a 32 x 2 group the same console threads, and half... | `crates/victory-shader/src/emit/lower.rs` |
 | `VICTORY_TRACE_GUARDS` | value<br>shader cache key |  |  | `crates/victory-shader/src/resource.rs` |
+| `VICTORY_WALK_LOOP_LIMIT` | value<br>shader cache key |  | The iteration limit of a compute loop that walks a ray-tracing structure (`crate::loops::walk_heads`: its body tests structure nodes), where every other compute loop stops at 4,096 rounds. Such a walk is bounded by the program itself (a count of steps it checks against its own maximum, up to 65,535 in programs seen); cut at 4,096 a lane's ray ends early and the result it stores (a reflection... | `crates/victory-shader/src/emit/mod.rs` |
 | `VICTORY_WARP` | value<br>shader cache key |  | The default adapter, or WARP with `warp` (or `VICTORY_WARP=1`). `VICTORY_WARP=only`: WARP where it is asked for and no default adapter, as on a PC without a graphics card (what the tests do there). | `crates/victory-shader/src/emit/host.rs` |
 | `VICTORY_WAVE64_REFUSE` | value<br>shader cache key |  |  | `crates/victory-shader/src/emit/mod.rs` |
 | `VICTORY_WAVE_ALIKE` | value<br>shader cache key |  | Whether the values a first-lane read may take from its own host wave are found by \[`lane_alike`\] (values alike in a console wave under conditions alike in it; three programs of the ray-tracing structure builder need it to run as two host waves) and not by \[`lane_uniform`\]: on unless `VICTORY_WAVE_ALIKE=0`. | `crates/victory-shader/src/emit/lower.rs` |
