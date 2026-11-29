@@ -1,8 +1,9 @@
 //! Where every thread is: `VICTORY_STACKS=<seconds>[,<seconds>...]` prints
 //! each thread's unwound stack as `module+rva` that many seconds after
 //! [`dump_stacks_on_schedule`], to find what a title waits on (diagnostics
-//! builds). The unwinding of another thread's stack is also the sampling
-//! profiler's (`crate::profile`, every build).
+//! builds); [`watch_stalls`] prints them when presents stop (every build).
+//! The unwinding of another thread's stack is also the sampling profiler's
+//! (`crate::profile`, every build).
 
 use std::ffi::c_void;
 
@@ -17,16 +18,11 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
 };
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcessId, GetCurrentThreadId, GetThreadDescription, ResumeThread, SuspendThread,
-};
-#[cfg(any(test, feature = "diagnostics"))]
-use windows_sys::Win32::System::Threading::{
-    OpenThread, THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION, THREAD_SUSPEND_RESUME,
+    GetCurrentProcessId, GetCurrentThreadId, GetThreadDescription, OpenThread, ResumeThread,
+    SuspendThread, THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION, THREAD_SUSPEND_RESUME,
 };
 
-#[cfg(feature = "diagnostics")]
-use crate::crash::locate;
-use crate::crash::{MAX_FRAMES, unwind_into};
+use crate::crash::{MAX_FRAMES, locate, unwind_into};
 
 /// Reads `VICTORY_STACKS` and, if set, starts a thread that prints every
 /// thread's stack at each listed time (seconds from now).
@@ -108,8 +104,8 @@ pub(crate) fn other_threads() -> Vec<u32> {
 
 /// Prints every other thread's stack to stderr. Each thread is suspended
 /// only while its context is read and unwound into a buffer allocated
-/// beforehand (it may hold the heap lock).
-#[cfg(feature = "diagnostics")]
+/// beforehand (it may hold the heap lock). In every build: the watch on a
+/// frame that stopped ([`watch_stalls`]) prints it too.
 pub fn dump_stacks() {
     let ids = other_threads();
     eprintln!("Rox-box: stacks of {} threads", ids.len());
@@ -137,6 +133,65 @@ pub fn dump_stacks() {
         // SAFETY: we opened it.
         unsafe { CloseHandle(thread) };
     }
+}
+
+/// How long without a present every thread's stack is printed after, the
+/// first time and the second (seconds). A title may watch its own frame and
+/// end the process when it stops: one ended itself 30 s after its last
+/// present, with nothing in the log of where its frame stood. Two prints
+/// tell a thread that waits (the same stack) from one that runs on.
+const STALL_PRINTS_S: [u64; 2] = [8, 24];
+
+/// A present this soon after the one before (seconds) ends a stall: the
+/// next one is printed again.
+const STALL_OVER_S: u64 = 2;
+
+/// One look of the watch ([`watch_stalls`]): with `since_us` since the last
+/// present (`None`: none yet) and `printed` prints made in this stall,
+/// whether to print now, and the prints made after the look.
+fn stall_look(since_us: Option<u64>, printed: usize) -> (bool, usize) {
+    let Some(us) = since_us else {
+        return (false, 0);
+    };
+    if us < STALL_OVER_S * 1_000_000 {
+        return (false, 0);
+    }
+    match STALL_PRINTS_S.get(printed) {
+        Some(&at) if us >= at * 1_000_000 => (true, printed + 1),
+        _ => (false, printed),
+    }
+}
+
+/// The watch on a frame that stopped, in every build: once a second it asks
+/// the run report how long ago the last present was, and when presents have
+/// stopped for [`STALL_PRINTS_S`] it prints every thread's stack
+/// ([`dump_stacks`]) to the log, twice a stall at most. Nothing runs before
+/// the first present, nor without a run report (`VICTORY_REPORT=0`: presents
+/// are not counted then).
+pub fn watch_stalls() {
+    // `VICTORY_STALL_STACKS=0` turns the watch off: nothing is printed when
+    // presents stop. Unset (or any other value): on.
+    if std::env::var_os("VICTORY_STALL_STACKS").is_some_and(|v| v == "0") {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("victory stall watch".into())
+        .spawn(|| {
+            let mut printed = 0;
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                let since = victory_core::report::since_last_present_us();
+                let (print, now) = stall_look(since, printed);
+                printed = now;
+                if print {
+                    eprintln!(
+                        "Rox-box: no present for {:.1} s: where every thread is (VICTORY_STALL_STACKS=0: not shown)",
+                        since.unwrap_or(0) as f64 / 1e6
+                    );
+                    dump_stacks();
+                }
+            }
+        });
 }
 
 /// The thread's frames and its current and base scheduling priority (0-31).
@@ -247,10 +302,27 @@ mod tests {
         assert!(start_of(thread) != 0);
         // SAFETY: opened above.
         unsafe { CloseHandle(thread) };
-        #[cfg(feature = "diagnostics")]
         dump_stacks();
         stop_tx.send(()).unwrap();
         parked.join().unwrap();
+    }
+
+    /// No print before the first present or while presents come; the first
+    /// after 8 s without one, the second after 24 s, then none until
+    /// presents came again (a new stall is printed again).
+    #[test]
+    fn a_stall_is_printed_twice_and_again_after_presents() {
+        let s = |secs: u64| Some(secs * 1_000_000);
+        assert_eq!(stall_look(None, 0), (false, 0));
+        assert_eq!(stall_look(s(1), 0), (false, 0));
+        assert_eq!(stall_look(s(7), 0), (false, 0));
+        assert_eq!(stall_look(s(8), 0), (true, 1));
+        assert_eq!(stall_look(s(9), 1), (false, 1));
+        assert_eq!(stall_look(s(24), 1), (true, 2));
+        assert_eq!(stall_look(s(300), 2), (false, 2));
+        // Presents again: the stall is over.
+        assert_eq!(stall_look(s(0), 2), (false, 0));
+        assert_eq!(stall_look(s(8), 0), (true, 1));
     }
 
     /// Times no `Duration` holds are left out instead of panicking the dump

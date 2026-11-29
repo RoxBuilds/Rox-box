@@ -247,6 +247,88 @@ pub fn refused(d: &ffx::DispatchUpscale, sizes: &Sizes) -> Option<&'static str> 
     None
 }
 
+/// The jitter offsets of the upscale dispatches seen in a stretch: how many,
+/// how many were zero on both axes, the least and most on each axis, and
+/// how many changed from the one before. A temporal upscaler needs a new
+/// subpixel offset each frame: offsets that stay zero, or the same, leave
+/// it nothing to gather detail from, and the picture is blurred.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct JitterSeen {
+    pub dispatches: u64,
+    pub zero: u64,
+    pub changed: u64,
+    pub least: ffx::Coords,
+    pub most: ffx::Coords,
+    pub last: ffx::Coords,
+}
+
+impl JitterSeen {
+    pub const NONE: JitterSeen = JitterSeen {
+        dispatches: 0,
+        zero: 0,
+        changed: 0,
+        least: ffx::Coords { x: f32::INFINITY, y: f32::INFINITY },
+        most: ffx::Coords { x: f32::NEG_INFINITY, y: f32::NEG_INFINITY },
+        last: ffx::Coords { x: 0.0, y: 0.0 },
+    };
+
+    /// Counts the offset `j` of one dispatch.
+    pub fn add(&mut self, j: ffx::Coords) {
+        if self.dispatches > 0 && (j.x != self.last.x || j.y != self.last.y) {
+            self.changed += 1;
+        }
+        self.dispatches += 1;
+        if j.x == 0.0 && j.y == 0.0 {
+            self.zero += 1;
+        }
+        self.least = ffx::Coords { x: self.least.x.min(j.x), y: self.least.y.min(j.y) };
+        self.most = ffx::Coords { x: self.most.x.max(j.x), y: self.most.y.max(j.y) };
+        self.last = j;
+    }
+}
+
+/// Whether the jitter offsets the title gives its upscale dispatches are
+/// said once a second ([`note_jitter`]).
+fn jitter_log() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    // `VICTORY_UPSCALE_JITTER_LOG=0` turns off the once-a-second line of the
+    // jitter offsets the title's upscale dispatches carry. Unset (or any
+    // other value): on while the host upscaler takes dispatches.
+    *ON.get_or_init(|| std::env::var_os("VICTORY_UPSCALE_JITTER_LOG").is_none_or(|v| v != "0"))
+}
+
+/// The offsets seen since the last line, and when that was.
+static JITTER: std::sync::Mutex<(JitterSeen, Option<std::time::Instant>)> = std::sync::Mutex::new((JitterSeen::NONE, None));
+
+/// Counts the jitter offset of an upscale dispatch the host takes, and says
+/// once a second what the offsets were ([`JitterSeen`]).
+pub fn note_jitter(j: ffx::Coords) {
+    if !jitter_log() {
+        return;
+    }
+    let mut seen = JITTER.lock().unwrap_or_else(|e| e.into_inner());
+    seen.0.add(j);
+    let now = std::time::Instant::now();
+    let since = *seen.1.get_or_insert(now);
+    if now.duration_since(since) < std::time::Duration::from_secs(1) {
+        return;
+    }
+    let s = std::mem::replace(&mut seen.0, JitterSeen::NONE);
+    seen.1 = Some(now);
+    drop(seen);
+    tracing::info!(
+        "host upscaler: jitter offsets of the last second (render pixels; VICTORY_UPSCALE_JITTER_LOG=0: not said): \
+         {} dispatches, x {:.3}..{:.3}, y {:.3}..{:.3}, {} changed from the one before, {} zero on both axes",
+        s.dispatches,
+        s.least.x,
+        s.most.x,
+        s.least.y,
+        s.most.y,
+        s.changed,
+        s.zero
+    );
+}
+
 /// The host upscaler's dispatch of the title's `d`: its numbers as the
 /// title gave them, on `list` (our host list) and the host resources `res`
 /// (colour, depth, motion vectors, exposure, reactive, transparency and
@@ -484,6 +566,7 @@ mod host {
             state.copied();
             COUNTS[HOST_DISPATCHES].fetch_add(1, Relaxed);
             first_dispatch(d);
+            super::note_jitter(d.jitter_offset);
             Ok(())
         }
     }
@@ -788,6 +871,23 @@ mod tests {
         let mut reset = d;
         reset.reset = 1;
         assert_eq!(host_dispatch(&reset, std::ptr::null_mut(), host).reset, 1);
+    }
+
+    /// The offsets' range, the zero ones and the changes are counted; none
+    /// seen is no range.
+    #[test]
+    fn jitter_offsets_are_counted() {
+        let mut s = JitterSeen::NONE;
+        let c = |x, y| ffx::Coords { x, y };
+        for j in [c(-0.0, -0.0), c(0.25, -0.5), c(0.25, -0.5), c(-0.375, 0.125)] {
+            s.add(j);
+        }
+        assert_eq!((s.dispatches, s.zero, s.changed), (4, 1, 2));
+        assert_eq!((s.least, s.most), (c(-0.375, -0.5), c(0.25, 0.125)));
+        // Every dispatch at zero: nothing for the upscaler to gather.
+        let mut z = JitterSeen::NONE;
+        (0..3).for_each(|_| z.add(c(0.0, 0.0)));
+        assert_eq!((z.dispatches, z.zero, z.changed), (3, 3, 0));
     }
 
     #[test]

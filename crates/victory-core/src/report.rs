@@ -783,6 +783,14 @@ static LAST_PRESENT_US: AtomicU64 = AtomicU64::new(u64::MAX);
 static FIRST_PRESENT_US: AtomicU64 = AtomicU64::new(u64::MAX);
 static FIRST_DRAW_US: AtomicU64 = AtomicU64::new(u64::MAX);
 
+/// Microseconds since the last present; `None` before the first, or while
+/// no report is kept (presents are counted only then). For the watch on a
+/// frame that stopped (the loader's `watch_stalls`).
+pub fn since_last_present_us() -> Option<u64> {
+    let last = LAST_PRESENT_US.load(Relaxed);
+    (last != u64::MAX).then(|| now_us().saturating_sub(last))
+}
+
 /// The timeline's window of `us` since the start (a longer run adds to the
 /// last).
 fn window_of(us: u64) -> usize {

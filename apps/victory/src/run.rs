@@ -164,6 +164,8 @@ pub fn run(
     // The sampling profiler (`VICTORY_PROFILE`), in every build: nothing runs
     // unless it is set.
     victory_loader::profile_on_schedule(victory_hle::frame_phase);
+    // Every thread's stack in the log when presents stop (`VICTORY_STALL_STACKS=0`: not).
+    victory_loader::watch_stalls();
     #[cfg(feature = "diagnostics")]
     diagnostics(&image, &cfg);
     let late = Arc::new(LateDlls {

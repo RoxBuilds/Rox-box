@@ -4,7 +4,7 @@ Every `VICTORY_*` environment variable the source reads. This file is generated 
 
 To add a switch, write it in the code (`switch::on`, `toggled!` or a value read), describe it in a comment directly above the read, and run `cargo xtask switches`. `cargo xtask switches --check` (and `cargo test`) fail when this file is stale. `scripts\play.ps1` clears every other `VICTORY_*` variable; see [ARCHITECTURE.md](../ARCHITECTURE.md#configuration-and-switches).
 
-513 switches: 9 paths, 21 in `victory`, 6 in `victory-core`, 1 in `victory-formats`, 393 in `victory-gpu`, 33 in `victory-hle`, 8 in `victory-loader`, 42 in `victory-shader`.
+515 switches: 9 paths, 21 in `victory`, 6 in `victory-core`, 1 in `victory-formats`, 394 in `victory-gpu`, 33 in `victory-hle`, 9 in `victory-loader`, 42 in `victory-shader`.
 
 How to read the tables:
 
@@ -435,6 +435,7 @@ Folders and files, also settable under `[paths]` in `victory.toml` (the environm
 | `VICTORY_UPLOAD_AHEAD` | value | `1` built in, not with -Safe<br>`1` without -Safe | Whether it is on (`VICTORY_UPLOAD_AHEAD`; off). | `crates/victory-gpu/src/popwatch.rs`<br>`crates/victory-gpu/src/texture/ahead.rs` |
 | `VICTORY_UPLOAD_LOW` | value |  |  | `crates/victory-gpu/src/upload.rs` |
 | `VICTORY_UPLOAD_RETRY` | on unless `0` |  | Whether an upload buffer refused for want of memory is asked for once more, after a relief (`VICTORY_UPLOAD_RETRY`, on unless `0`, read once). | `crates/victory-gpu/src/host.rs` |
+| `VICTORY_UPSCALE_JITTER_LOG` | value |  | `VICTORY_UPSCALE_JITTER_LOG=0` turns off the once-a-second line of the jitter offsets the title's upscale dispatches carry. Unset (or any other value): on while the host upscaler takes dispatches. | `crates/victory-gpu/src/upscale.rs` |
 | `VICTORY_VIEW_BYTES` | value |  | Whether views off their copy's elements get a copy of their own bytes. On by default; `VICTORY_VIEW_BYTES=0` leaves them null, as before. | `crates/victory-gpu/src/descriptor/host.rs` |
 | `VICTORY_VIEW_BYTES_MB` | value |  | The most bytes copies of views' own bytes (\[`exact`\]) hold at once: `VICTORY_VIEW_BYTES_MB`, 256 unless set (0: no limit, as before). They are buffers of the memory the card shares with the PC, which can run out, the copies a list or a slot holds are never let go, and structured views off 16 bytes get them too on a card without raw twins (upstream b68e65e, `descriptor/host.rs`... | `crates/victory-gpu/src/shadow.rs` |
 | `VICTORY_VIEW_BYTES_POOL` | on unless `0` |  | Whether copies of views' own bytes (\[`exact`\]) of up to 64 KiB are cut from blocks of 1 MiB (\[`viewblocks`\]) instead of each being a buffer of its own (`VICTORY_VIEW_BYTES_POOL`, on unless `0`: a buffer each, made, or taken from those let go of with \[`view_bytes_reuse`\], as before). Ring positions move every frame, so such copies come and go, hundreds a frame; a buffer each was made resident... | `crates/victory-gpu/src/shadow.rs` |
@@ -521,6 +522,7 @@ Folders and files, also settable under `[paths]` in `victory.toml` (the environm
 | `VICTORY_PATCH_WAITS` | value |  |  | `crates/victory-loader/src/console_insn.rs` |
 | `VICTORY_PROFILE_RENEW` | value |  | Opens the threads that are new, and chooses the ones to sample. A thread the system lists under the id of an entry whose thread has exited, or was never opened, may be another thread with the id given again: it is opened, and if it runs, the entry is made anew from it and the old handle closed here (once: it leaves the map, so `close` never sees it). The old entry used to stay, with its handle... | `crates/victory-loader/src/profile.rs` |
 | `VICTORY_STACKS` | value<br>diagnostics builds only |  | Reads `VICTORY_STACKS` and, if set, starts a thread that prints every thread's stack at each listed time (seconds from now). | `crates/victory-loader/src/stacks.rs` |
+| `VICTORY_STALL_STACKS` | value |  | `VICTORY_STALL_STACKS=0` turns the watch off: nothing is printed when presents stop. Unset (or any other value): on. | `crates/victory-loader/src/stacks.rs` |
 
 ## victory-shader
 
