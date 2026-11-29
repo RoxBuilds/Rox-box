@@ -588,6 +588,12 @@ fn memory_map() {
     {
         set(Part::CardTextureBlocksFree, free);
     }
+    if crate::pool::on() {
+        set(Part::CardTexturesInBlocks, crate::pool::report_texture_held());
+    }
+    // `[memory.fit]`: what the card's fit cut and held back
+    // (`VICTORY_CARD_FIT`; left out with it off).
+    report::card_fit_set(crate::host::budget::fit_counts());
     // The pool's blocks hold the staging made from them (and what is free
     // in them); without the pool each staging buffer is its own.
     let staging = if crate::pool::on() {

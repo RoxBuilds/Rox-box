@@ -101,6 +101,22 @@ behaviour before it.
   nothing asked for during the sweep's idle time are replaced by copies of
   their levels of at most the band's side (256 texels at the least), up to 64
   a look; the slots show the old copy until the new one is uploaded.
+- **The card held to its budget** (`VICTORY_CARD_FIT`, on for every card; `0`
+  as before; `own` cuts copies of their own memory only). After a scene
+  loads, the kinds made after the textures (render targets, card copies of
+  title buffers, sparse tiles, ray-tracing arenas) took the card past its
+  budget for good, and the system moved what was past it into the PC's
+  memory. With the card past 98 % of its budget, copies of textures the
+  title fills are held to 2048 texels a side, halved after every three
+  looks still past it (down to `VICTORY_CARD_FIT_SIDE`, 512), on every
+  thread; the sweep cuts the copies above that side, the largest first,
+  idle or not by its time (a copy used in the last
+  `VICTORY_CARD_FIT_FRAMES`, 4, or held by a list stays), until the card is
+  back under 94 %. Copies in blocks of textures are cut only while the
+  compaction acts, 2 % of the budget a look, and the room they leave is not
+  filled by whole copies meanwhile. After ten looks under 90 % the side
+  doubles again. `[memory.fit]` in the run report says what it cut and held
+  back.
 - **Small textures while the card is full** (`VICTORY_SMALL_WHEN_FULL_KB`, 64 on
   small cards). A texture of which no smallest-levels copy can be made (one
   level, 64 texels a side or less, texture objects) gets a whole copy past the

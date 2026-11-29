@@ -62,8 +62,14 @@ use std::time::{Duration, Instant};
 /// `card_relief_freed_mib` only what went back to the system (a 7 counted
 /// the blocks made ahead that were made again at once), and adds
 /// `card_relief_in_blocks_mib`, `card_compact_blocks_released` and
-/// `card_compact_returned_mib`.
-pub const FORMAT: u32 = 8;
+/// `card_compact_returned_mib`. 9 adds to `[memory.pressure]` the card's
+/// memory past its budget at the governor's looks (`card_over_budget_s`,
+/// `card_over_budget_mib_max`, `card_over_budget_mib_mean`,
+/// `card_over_budget_mib_mean_when_over`), `[memory.fit]` (what the card's
+/// fit cut and held back), and to `[memory.map]` the bytes of host copies in
+/// blocks of textures (`card_textures_in_blocks_mib`) and the card's use no
+/// category names (`card_not_named_mib`).
+pub const FORMAT: u32 = 9;
 /// Reports kept in the folder: the newest, this one included.
 pub const KEEP: usize = 20;
 /// How often the helper thread writes the report while the run goes on.
@@ -413,9 +419,17 @@ pub enum Stat {
     CardReliefInBlocks,
     CardCompactBlocks,
     CardCompactReturned,
+    /// Looks of the budget governor with the card's budget known; of those
+    /// that found the card past its budget, the microseconds since the look
+    /// before; the bytes past the budget, summed over those looks, and the
+    /// most at one.
+    CardLooks,
+    CardOverBudgetUs,
+    CardOverBudgetBytes,
+    CardOverBudgetMost,
 }
 
-const STATS: usize = Stat::CardCompactReturned as usize + 1;
+const STATS: usize = Stat::CardOverBudgetMost as usize + 1;
 static STAT: [AtomicU64; STATS] = [const { AtomicU64::new(0) }; STATS];
 
 /// One more of `stat`.
@@ -575,7 +589,8 @@ static LAST_LEVEL: AtomicU64 = AtomicU64::new(0);
 /// A look of the budget governor (about once a second) that found `level`
 /// (1 green, 2 yellow, 3 red) and the card's own memory at `card` (`[budget,
 /// used]` bytes): the time since the last look is the last level's, and a
-/// look with the card past its budget is counted.
+/// look with the card past its budget is counted, with the bytes past it and
+/// the time since the look before.
 pub fn memory_look(level: u64, card: [u64; 2]) {
     if !ACTIVE.load(Relaxed) {
         return;
@@ -587,8 +602,17 @@ pub fn memory_look(level: u64, card: [u64; 2]) {
         GOVERNOR_US[was as usize - 1].fetch_add(now.saturating_sub(last), Relaxed);
     }
     let [budget, used] = card;
+    if budget > 0 {
+        bump(Stat::CardLooks);
+    }
     if budget > 0 && used > budget {
         bump(Stat::CardOverBudgetLooks);
+        let over = used - budget;
+        STAT[Stat::CardOverBudgetBytes as usize].fetch_add(over, Relaxed);
+        max(Stat::CardOverBudgetMost, over);
+        if last != u64::MAX {
+            STAT[Stat::CardOverBudgetUs as usize].fetch_add(now.saturating_sub(last), Relaxed);
+        }
     }
 }
 
@@ -2369,10 +2393,13 @@ pub enum Part {
     /// Of the host lists alive, those kept idle for the next recordings (and
     /// in the reserve kept back for want of memory): a count.
     HostListsIdle,
+    /// Of [`Part::CardTextures`], what lies in blocks of textures (which give
+    /// the card nothing back until a whole block is empty), on the card.
+    CardTexturesInBlocks,
 }
 
 impl Part {
-    pub const ALL: [Part; 25] = [
+    pub const ALL: [Part; 26] = [
         Part::TitleCommitted,
         Part::TitleDefaultBlocks,
         Part::TitleBufferCopies,
@@ -2398,6 +2425,7 @@ impl Part {
         Part::HostListsDriver,
         Part::CardTextureBlocksFree,
         Part::HostListsIdle,
+        Part::CardTexturesInBlocks,
     ];
 
     /// The key the report writes it under (MiB for bytes, else a count).
@@ -2428,6 +2456,7 @@ impl Part {
             Part::HostListsDriver => "host_lists_driver_estimate_mib",
             Part::CardTextureBlocksFree => "card_texture_blocks_free_mib",
             Part::HostListsIdle => "host_lists_idle",
+            Part::CardTexturesInBlocks => "card_textures_in_blocks_mib",
         }
     }
 
@@ -2515,6 +2544,31 @@ impl MapSnapshot {
             .fold(0, u64::saturating_add)
     }
 
+    /// The card's memory in use ([`Part::CardInUse`]) less every part of it
+    /// known (textures, targets, tiles, copies of buffers, sparse tiles,
+    /// descriptor heaps, the blocks' free room; 0 if they add up to more);
+    /// `None` while the card's use is not known.
+    fn card_not_named(&self) -> Option<u64> {
+        let used = self.now[Part::CardInUse as usize];
+        if used == NOT_KNOWN {
+            return None;
+        }
+        let named = [
+            Part::CardTextures,
+            Part::CardTargets,
+            Part::CardTextureTiles,
+            Part::CardBufferCopies,
+            Part::CardSparseTiles,
+            Part::DescriptorHeaps,
+            Part::CardTextureBlocksFree,
+        ]
+        .iter()
+        .map(|p| self.now[*p as usize])
+        .filter(|&n| n != NOT_KNOWN)
+        .fold(0, u64::saturating_add);
+        Some(used.saturating_sub(named))
+    }
+
     /// The private commit less [`MapSnapshot::accounted`] (0 if the parts
     /// add up to more); `None` if the commit is not known.
     fn unaccounted(&self) -> Option<u64> {
@@ -2574,6 +2628,12 @@ fn memory_map(d: &mut Doc, m: &MapSnapshot) {
                 d.int(part.key(), value(part, n));
             }
         }
+        if kind == PartKind::Beside
+            && let Some(rest) = m.card_not_named()
+        {
+            d.comment("the card's memory in use less every category of it above: what none of them names (by the system's count)");
+            d.int("card_not_named_mib", mib(rest));
+        }
     }
     d.table("memory.map.peak");
     d.comment("the most each category held when a report was written (a report is written every 30 s and at the end)");
@@ -2604,6 +2664,65 @@ static VIEW_COPIES: [AtomicU64; 4] = [const { AtomicU64::new(NOT_KNOWN) }; 4];
 pub fn view_copies_set(cut: u64, own: u64, blocks: u64, bytes: u64) {
     for (at, n) in VIEW_COPIES.iter().zip([cut, own, blocks, bytes]) {
         at.store(n.min(NOT_KNOWN - 1), Relaxed);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The card's fit (`[memory.fit]`): what the GPU side's fit of the card to its
+// budget cut and held back (`VICTORY_CARD_FIT`), given as it samples its
+// counters (`card_fit_set`); left out of the report while the fit is off.
+
+/// The keys of `[memory.fit]`, in the order the GPU side gives the numbers
+/// (its `host::budget::FitCount`), and whether each is bytes.
+pub const CARD_FIT_KEYS: [(&str, bool); 14] = [
+    ("fit_looks", false),
+    ("fit_side_least", false),
+    ("fit_side_lowered", false),
+    ("fit_side_raised", false),
+    ("cut_own_copies", false),
+    ("cut_own_mib", true),
+    ("cut_in_blocks_copies", false),
+    ("cut_in_blocks_mib", true),
+    ("held_in_use", false),
+    ("held_in_blocks", false),
+    ("held_in_blocks_mib", true),
+    ("refused", false),
+    ("pool_room_whole_held", false),
+    ("made_at_fit_side", false),
+];
+
+/// The fit's numbers ([`CARD_FIT_KEYS`]), and whether they were given.
+static CARD_FIT: [AtomicU64; CARD_FIT_KEYS.len()] = [const { AtomicU64::new(0) }; CARD_FIT_KEYS.len()];
+static CARD_FIT_GIVEN: AtomicBool = AtomicBool::new(false);
+
+/// The card's fit as counted now, in [`CARD_FIT_KEYS`]' order (the least
+/// side 0 while it was never bounded); `None`: the fit is off, and the table
+/// is left out.
+pub fn card_fit_set(counts: Option<[u64; CARD_FIT_KEYS.len()]>) {
+    let Some(counts) = counts else { return };
+    for (at, n) in CARD_FIT.iter().zip(counts) {
+        at.store(n, Relaxed);
+    }
+    CARD_FIT_GIVEN.store(true, Relaxed);
+}
+
+fn card_fit_take() -> Option<[u64; CARD_FIT_KEYS.len()]> {
+    CARD_FIT_GIVEN.load(Relaxed).then(|| std::array::from_fn(|i| CARD_FIT[i].load(Relaxed)))
+}
+
+/// `[memory.fit]`, if given.
+fn memory_fit(d: &mut Doc, v: Option<[u64; CARD_FIT_KEYS.len()]>) {
+    let Some(v) = v else { return };
+    let mib = |b: u64| (b + (1 << 19)) >> 20;
+    d.table("memory.fit");
+    d.comment("the card held to its budget by host copies of textures the title fills (VICTORY_CARD_FIT), since the start:");
+    d.comment("looks with their side bounded, the least side (texels; 0: never bounded), times it was lowered and raised;");
+    d.comment("copies cut (of their own memory, in blocks of textures) and their MiB before the cut; times the sweep found a");
+    d.comment("copy above the side and held it back: used within the last frames, in a block, refused by the cut (a list");
+    d.comment("holds it, or it cannot be made with fewer levels); copies the texture pass did not make whole in the blocks'");
+    d.comment("room, and new copies made with fewer levels for the fit's side");
+    for (&(key, bytes), n) in CARD_FIT_KEYS.iter().zip(v) {
+        d.int(key, if bytes { mib(n) } else { n });
     }
 }
 
@@ -3342,6 +3461,14 @@ fn run_sections(d: &mut Doc, s: &Snapshot) {
     let over = s.stat(Stat::CardOverBudgetLooks);
     d.boolean("vram_over_budget", over > 0);
     d.int("vram_over_budget_looks", over);
+    d.comment("the card's memory past its budget at those looks: seconds of the looks that found it past (each counts the");
+    d.comment("time since the look before), MiB past at the most, on average over all looks and over those past");
+    let looks = s.stat(Stat::CardLooks);
+    let past = s.stat(Stat::CardOverBudgetBytes) as f64 / (1u64 << 20) as f64;
+    d.float("card_over_budget_s", s.stat(Stat::CardOverBudgetUs) as f64 / 1e6);
+    d.int("card_over_budget_mib_max", mib(s.stat(Stat::CardOverBudgetMost)));
+    d.float("card_over_budget_mib_mean", if looks > 0 { past / looks as f64 } else { 0.0 });
+    d.float("card_over_budget_mib_mean_when_over", if over > 0 { past / over as f64 } else { 0.0 });
     d.comment("looks that found the card past the line of its relief (95 % of its budget, until it is back under 90 %),");
     d.comment("and what they let go of at once (empty blocks of textures; the rest goes in the sweeps after them)");
     d.int("card_relief_looks", s.stat(Stat::CardReliefLooks));
@@ -3364,6 +3491,7 @@ fn run_sections(d: &mut Doc, s: &Snapshot) {
     d.float("mapped_wait_ms", ms(Stat::MappedUs));
     d.float("mapped_wait_longest_ms", ms(Stat::MappedLongestUs));
 
+    memory_fit(d, card_fit_take());
     memory_views(d, s);
     memory_map(d, &s.map);
     view_copies(d, view_copies_take());
@@ -4667,6 +4795,90 @@ mod tests {
         assert!(total(&after) - total(&before) >= 5_000);
         assert!(after.stat(Stat::CardOverBudgetLooks) > before.stat(Stat::CardOverBudgetLooks));
         assert!(after.lowest[0] <= 1 << 20 && after.lowest[1] <= 3 << 20);
+        // The look past the budget counts its 50 bytes past it and the time
+        // since the look before; both looks count as looks.
+        let grew = |stat: Stat| after.stat(stat) - before.stat(stat);
+        assert!(grew(Stat::CardLooks) >= 2);
+        assert!(grew(Stat::CardOverBudgetBytes) >= 50);
+        assert!(after.stat(Stat::CardOverBudgetMost) >= 50);
+        assert!(grew(Stat::CardOverBudgetUs) >= 5_000);
+    }
+
+    /// `[memory.pressure]` says how far past its budget the card was: the
+    /// most, the mean over all looks and over those past it, and the time.
+    #[test]
+    fn the_pressure_says_how_far_past_its_budget_the_card_was() {
+        let mut s = Snapshot::take();
+        for (stat, n) in [
+            (Stat::CardLooks, 200),
+            (Stat::CardOverBudgetLooks, 50),
+            (Stat::CardOverBudgetBytes, 50 * 1_500 * MIB),
+            (Stat::CardOverBudgetMost, 2_459 * MIB),
+            (Stat::CardOverBudgetUs, 51_500_000),
+        ] {
+            s.stats[stat as usize] = n;
+        }
+        let text = render(&s);
+        let parsed: toml::Table = toml::from_str(&text).unwrap_or_else(|e| panic!("{e}\n{text}"));
+        let pressure = &parsed["memory"]["pressure"];
+        assert_eq!(pressure["card_over_budget_s"].as_float(), Some(51.5));
+        assert_eq!(pressure["card_over_budget_mib_max"].as_integer(), Some(2_459));
+        assert_eq!(pressure["card_over_budget_mib_mean"].as_float(), Some(375.0));
+        assert_eq!(pressure["card_over_budget_mib_mean_when_over"].as_float(), Some(1_500.0));
+        assert_eq!(pressure["vram_over_budget_looks"].as_integer(), Some(50));
+    }
+
+    /// `[memory.fit]` says its numbers, bytes in MiB, once the fit gave
+    /// them, and is left out before.
+    #[test]
+    fn the_fit_says_its_numbers_once_given() {
+        let mut d = Doc { out: String::new(), host: false };
+        memory_fit(&mut d, None);
+        assert!(d.out.is_empty());
+        let mut v = [0u64; CARD_FIT_KEYS.len()];
+        v[0] = 300;
+        v[1] = 512;
+        v[5] = 1_800 * MIB;
+        v[10] = 900 * MIB;
+        v[11] = 7;
+        memory_fit(&mut d, Some(v));
+        let table: toml::Table = toml::from_str(&d.out).unwrap_or_else(|e| panic!("{e}\n{}", d.out));
+        let fit = table["memory"]["fit"].as_table().expect("a table");
+        assert_eq!(fit.len(), CARD_FIT_KEYS.len());
+        assert_eq!(fit["fit_looks"].as_integer(), Some(300));
+        assert_eq!(fit["fit_side_least"].as_integer(), Some(512));
+        assert_eq!(fit["cut_own_mib"].as_integer(), Some(1_800));
+        assert_eq!(fit["held_in_blocks_mib"].as_integer(), Some(900));
+        assert_eq!(fit["refused"].as_integer(), Some(7));
+        assert_eq!(fit["made_at_fit_side"].as_integer(), Some(0));
+    }
+
+    /// The card's use no category names is its use less every one of them
+    /// known; not said while the card's use is not known.
+    #[test]
+    fn the_card_not_named_is_what_no_category_of_it_holds() {
+        let mut m = synthetic_map();
+        assert_eq!(m.card_not_named(), None);
+        assert!(!rendered_map(&m)["map"].as_table().expect("a table").contains_key("card_not_named_mib"));
+        for (part, mib) in [
+            (Part::CardInUse, 8_624),
+            (Part::CardTargets, 1_587),
+            (Part::CardBufferCopies, 1_616),
+            (Part::CardSparseTiles, 1_089),
+            (Part::DescriptorHeaps, 31),
+            (Part::CardTexturesInBlocks, 1_200),
+        ] {
+            m.now[part as usize] = mib * MIB;
+        }
+        // (The textures: 3,000 of the synthetic map; the copies in blocks are
+        // a part of them, not added again.)
+        assert_eq!(m.card_not_named(), Some((8_624 - 3_000 - 1_587 - 1_616 - 1_089 - 31) * MIB));
+        let map = rendered_map(&m);
+        let now = map["map"].as_table().expect("a table");
+        assert_eq!(now["card_not_named_mib"].as_integer(), Some(1_301));
+        assert_eq!(now["card_textures_in_blocks_mib"].as_integer(), Some(1_200));
+        m.now[Part::CardInUse as usize] = 10 * MIB;
+        assert_eq!(m.card_not_named(), Some(0));
     }
 
     /// The GPU side's split and the governor's looks reach `[gpu_time]`: the

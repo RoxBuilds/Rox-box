@@ -2017,15 +2017,29 @@ pub(crate) fn detail_side(memory: Option<[u64; 4]>) -> u64 {
 #[cfg(windows)]
 pub(crate) fn detail_side_why(memory: Option<[u64; 4]>) -> (u64, Why) {
     let relieving = crate::host::budget::card_relieving();
+    let fit = crate::host::budget::fit_side();
     let detail = detail();
     if detail == Detail::Off {
-        return relief_side((u64::MAX, Why::None), relieving);
+        return fit_side_of(relief_side((u64::MAX, Why::None), relieving), fit);
     }
     let pc_short = detail == Detail::CardAndPc && crate::host::commit::critical();
-    relief_side(
-        detail_side_as(detail, card_fill(memory), room_percent(), card_headroom(), pc_short, card_short_on()),
-        relieving,
+    fit_side_of(
+        relief_side(
+            detail_side_as(detail, card_fill(memory), room_percent(), card_headroom(), pc_short, card_short_on()),
+            relieving,
+        ),
+        fit,
     )
+}
+
+/// `side` (and why it is bounded) as the card's fit has it
+/// (`crate::host::budget::fit_side`, `fit`): at most its side, for the card's
+/// own count ([`Why::Whole`]). After the relief ends the fit's side grows
+/// back a step at a time, so a card just back under its line is not filled
+/// again at once by copies of every level.
+#[cfg(any(windows, test))]
+fn fit_side_of(side: (u64, Why), fit: u64) -> (u64, Why) {
+    if fit < side.0 { (fit, Why::Whole) } else { side }
 }
 
 /// The most texels a side of a new host copy's first level while the budget
@@ -2443,8 +2457,9 @@ pub(crate) fn want_level(this: This, first: u32) {
     }
     // Of fewer levels for a card in the band below its line ([`detail`]),
     // or cut down by the sweep: replaced only by one with more levels than
-    // it has, as the band allows now (the one made next is of those).
-    let side = CAP.get();
+    // it has, as the band allows now (the one made next is of those), and
+    // the card's fit on any thread (`crate::host::budget::fit_side`).
+    let side = CAP.get().min(crate::host::budget::fit_side());
     if host.tail && side != u64::MAX && side_base(&r.desc, first, side) >= host.base {
         return;
     }
@@ -2834,7 +2849,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         // pick by index among them.
         let mut base = 0;
         let mut tail = false;
-        let (mut detailed, mut smallest) = (false, false);
+        let (mut detailed, mut smallest, mut for_fit) = (false, false, false);
         if shape_fits && r.host.placed.load(Relaxed) && held_only() && alias_of(this).is_none() {
             let wanted = r.host.wanted.load(Relaxed);
             let viewed = crate::descriptor::host::first_viewed(r.data() as u64).unwrap_or(u32::MAX);
@@ -2854,18 +2869,24 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             // Fewer levels while the card is in the band below its line
             // ([`detail`]), in the place of a copy with fewer still too:
             // `want_level` replaced that one only because this side gives
-            // more than it had.
-            let side = CAP.get();
+            // more than it had. And at most the card's fit's side, on any
+            // thread (`crate::host::budget::fit_side`): a copy made by a
+            // draw or a view's write went by no band, and made whole the
+            // copies the sweep had cut.
+            let cap = CAP.get();
+            let fit = crate::host::budget::fit_side();
+            let side = cap.min(fit);
             if side != u64::MAX {
                 let fewer = side_base(&r.desc, if first == u32::MAX { 0 } else { first }, side);
                 if fewer > base {
                     (base, tail, detailed, smallest) = (fewer, true, true, false);
+                    for_fit = fit < cap;
                 }
             }
             // As the sweep cut the last one down ([`cut_idle`]).
             let cut = r.host.cut.swap(0, Relaxed);
             if cut > base && cut < u32::from(r.desc.mip_levels) {
-                (base, tail, detailed, smallest) = (cut, true, false, false);
+                (base, tail, detailed, smallest, for_fit) = (cut, true, false, false, false);
             }
         }
         let texture = match texture {
@@ -2929,7 +2950,11 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         if detailed {
             DETAILED[0].fetch_add(1, Relaxed);
             DETAILED[1].fetch_add(host.bytes, Relaxed);
-            DETAIL_WHY[usize::from(CAP_WHY.get()).min(3)].fetch_add(1, Relaxed);
+            let why = if for_fit { Why::Whole as u8 } else { CAP_WHY.get() };
+            DETAIL_WHY[usize::from(why).min(3)].fetch_add(1, Relaxed);
+            if for_fit {
+                crate::host::budget::fit_count(crate::host::budget::FitCount::MadeAtSide, 0);
+            }
         }
         if smallest {
             let n = TAILS[0].fetch_add(1, Relaxed) + 1;
@@ -3668,6 +3693,12 @@ fn let_go_sliced(idle_ms: u64, most: u64, slice_ms: u64, cut_side: u64, relievin
     let mut moving: Vec<(usize, u64)> = Vec::new();
     let mut hinted: Vec<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, u8)> = Vec::new();
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
+    // The card's fit (`crate::host::budget::fit_side`): copies larger than
+    // its side, while it wants bytes back ([`fit_cut`]).
+    let fit = crate::host::budget::fit_side();
+    let fit_wants = crate::host::budget::fit_wants();
+    let fitting = fit != u64::MAX && fit_wants.iter().any(|&n| n > 0);
+    let mut over_fit: Vec<(u64, u64, usize)> = Vec::new();
     {
         let all = textures();
         let next = walk_from(
@@ -3694,6 +3725,9 @@ fn let_go_sliced(idle_ms: u64, most: u64, slice_ms: u64, cut_side: u64, relievin
                     // the order goes by it, and only while relieved.)
                     let bytes = if largest_first { footprint(&r.desc).map_or(0, |f| f.size) } else { 0 };
                     idle.push((used & 0xffff_ffff, bytes, at));
+                }
+                if fitting && fit_shape(&r.desc, fit) && r.host.placed.load(Relaxed) {
+                    over_fit.push((footprint(&r.desc).map_or(0, |f| f.size), used, at));
                 }
             },
         );
@@ -3771,6 +3805,12 @@ fn let_go_sliced(idle_ms: u64, most: u64, slice_ms: u64, cut_side: u64, relievin
                 }
             }
         }
+        // The card's fit: the copies above its side, the largest first, idle
+        // or not by the sweep's time (a few frames without a use do), until
+        // the bytes it wants are back.
+        if fitting && !over_fit.is_empty() {
+            fit_cut(&mut over_fit, fit);
+        }
         // The hints of those that stay (after the letting go: a texture held
         // for its hint would not be let go).
         for (at, since) in moving {
@@ -3805,6 +3845,91 @@ fn let_go_sliced(idle_ms: u64, most: u64, slice_ms: u64, cut_side: u64, relievin
                 first.unwrap_or(0)
             )
         });
+    }
+}
+
+/// Whether a texture described by `desc` may have a host copy larger than
+/// `side` texels a side that the card's fit cuts ([`fit_cut`]): one 2D
+/// texture of more than one level and one sample, whose first level is
+/// larger than that ([`cut_idle`] cuts no other).
+#[cfg(any(windows, test))]
+fn fit_shape(desc: &ResourceDesc, side: u64) -> bool {
+    const TEXTURE_2D: u32 = 3;
+    desc.dimension == TEXTURE_2D
+        && desc.depth_or_array_size == 1
+        && desc.mip_levels > 1
+        && desc.sample_count <= 1
+        && desc.width.max(u64::from(desc.height)) > side
+}
+
+/// The order [`fit_cut`] tries copies in: of each, its size in title memory,
+/// when it was last used and where it is. The largest first (a few large
+/// copies give back the most for the fewest uploads, and one of its own
+/// memory is given back the moment it goes), the longest idle among the same
+/// size.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn fit_order(over: &mut [(u64, u64, usize)]) {
+    over.sort_unstable_by(|a, b| b.0.cmp(&a.0).then((a.1 & 0xffff_ffff).cmp(&(b.1 & 0xffff_ffff))).then(a.2.cmp(&b.2)));
+}
+
+/// The most copies one look of the sweep cuts for the card's fit: each is
+/// made and uploaded again.
+#[cfg(windows)]
+const FIT_CUTS_A_LOOK: usize = 16;
+
+/// The card's fit (`crate::host::budget::fit_side`, `VICTORY_CARD_FIT`): of
+/// `over` (copies of textures this look of the sweep found larger than
+/// `side`, [`fit_shape`]), cuts those whose host copy has more than `side`
+/// texels a side down to it ([`cut_idle`]), the largest first, until the
+/// bytes the fit wants this look are back, [`FIT_CUTS_A_LOOK`] at most. Not
+/// one used within the last frames (`crate::host::budget::fit_frames`), nor
+/// one a list holds; one in a block of textures only within the share of
+/// them the fit allows (`crate::host::budget::fit_wants`). A copy cut goes
+/// on showing in its slots until the one made in its place, with fewer
+/// levels, has been uploaded.
+#[cfg(windows)]
+fn fit_cut(over: &mut [(u64, u64, usize)], side: u64) {
+    use crate::host::budget::{FitCount, fit_count, fit_took, fit_wants};
+    use std::sync::atomic::Ordering::Relaxed;
+    fit_order(over);
+    let frames = crate::host::budget::fit_frames();
+    let idle = |used: u64| crate::host::long_ago(used, 0, frames);
+    let mut cuts = 0;
+    for &(size, _, at) in over.iter() {
+        let [own, blocks] = fit_wants();
+        if (own == 0 && blocks == 0) || cuts >= FIT_CUTS_A_LOOK {
+            break;
+        }
+        // SAFETY: a texture leaves the table before it is freed, under the
+        // lock the caller holds (`Drop for Resource`).
+        let r = unsafe { &*(at as *const Resource) };
+        // Its copy, if it has one larger than the side.
+        let copy = {
+            let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+            made.as_ref().map(|(host, _)| (host.base, host.pooled))
+        };
+        let Some((base, pooled)) = copy else { continue };
+        if (r.desc.width >> base).max(u64::from(r.desc.height) >> base) <= side {
+            continue;
+        }
+        if !idle(r.host.used.load(Relaxed)) {
+            fit_count(FitCount::HeldInUse, 0);
+            continue;
+        }
+        if (pooled && blocks == 0) || (!pooled && own == 0) {
+            if pooled {
+                fit_count(FitCount::HeldInBlocks, size);
+            }
+            continue;
+        }
+        match cut_idle(r, at, side, &idle, false) {
+            Some((had, in_block)) => {
+                cuts += 1;
+                fit_took(in_block, had);
+                crate::host::budget::relief_let_go(in_block, had);
+            }
+            None => fit_count(FitCount::Refused, 0),
+        }
     }
 }
 
@@ -5313,6 +5438,60 @@ mod tests {
         assert_eq!(relief_side((128, Why::Queue), true), (128, Why::Queue));
         assert_eq!(relief_side((u64::MAX, Why::None), false), (u64::MAX, Why::None));
         assert_eq!(relief_side((1024, Why::Queue), false), (1024, Why::Queue));
+    }
+
+    /// The card's fit bounds new copies by its side whatever else bounds
+    /// them less, for the card's own count; with no bound of its own it
+    /// changes nothing.
+    #[test]
+    fn the_fit_bounds_new_copies_by_its_side() {
+        assert_eq!(fit_side_of((u64::MAX, Why::None), 1024), (1024, Why::Whole));
+        assert_eq!(fit_side_of((2048, Why::Queue), 512), (512, Why::Whole));
+        assert_eq!(fit_side_of((256, Why::Whole), 512), (256, Why::Whole));
+        assert_eq!(fit_side_of((128, Why::Queue), 512), (128, Why::Queue));
+        assert_eq!(fit_side_of((u64::MAX, Why::None), u64::MAX), (u64::MAX, Why::None));
+        assert_eq!(fit_side_of((1024, Why::Pc), u64::MAX), (1024, Why::Pc));
+        // After the relief: no more than 256 while it lasts, the fit's side
+        // when it is smaller.
+        assert_eq!(fit_side_of(relief_side((u64::MAX, Why::None), true), 512), (RELIEF_SIDE, Why::Whole));
+        assert_eq!(fit_side_of(relief_side((u64::MAX, Why::None), false), 512), (512, Why::Whole));
+    }
+
+    /// The fit cuts only 2D textures of more than one level and one sample
+    /// whose first level is larger than its side, the largest first and the
+    /// longest idle among the same size.
+    #[test]
+    fn the_fit_cuts_the_largest_2d_textures_above_its_side() {
+        let desc = |dimension: u32, width: u64, height: u32, depth: u16, mips: u16, samples: u32| ResourceDesc {
+            dimension,
+            alignment: 0,
+            width,
+            height,
+            depth_or_array_size: depth,
+            mip_levels: mips,
+            format: 71,
+            sample_count: samples,
+            sample_quality: 0,
+            layout: 0,
+            flags: 0,
+        };
+        assert!(fit_shape(&desc(3, 4096, 4096, 1, 13, 1), 1024));
+        assert!(fit_shape(&desc(3, 2048, 512, 1, 12, 1), 1024));
+        assert!(fit_shape(&desc(3, 256, 2048, 1, 12, 1), 1024));
+        assert!(!fit_shape(&desc(3, 1024, 1024, 1, 11, 1), 1024));
+        assert!(!fit_shape(&desc(3, 4096, 4096, 1, 1, 1), 1024));
+        assert!(!fit_shape(&desc(3, 4096, 4096, 6, 13, 1), 1024));
+        assert!(!fit_shape(&desc(3, 4096, 4096, 1, 13, 4), 1024));
+        assert!(!fit_shape(&desc(4, 512, 512, 64, 10, 1), 256));
+        assert!(!fit_shape(&desc(2, 4096, 1, 1, 13, 1), 1024));
+        // (bytes, last used, where)
+        let mut over = [(16 * MIB, 30, 1), (64 * MIB, 20, 2), (64 * MIB, 10, 3), (MIB, 5, 4), (22 * MIB, 40, 5)];
+        fit_order(&mut over);
+        assert_eq!(over.map(|c| c.2), [3, 2, 5, 1, 4]);
+        // The frame count in the high word of a moment is not its age.
+        let mut over = [(8 * MIB, (9 << 32) | 50, 1), (8 * MIB, (1 << 32) | 70, 2)];
+        fit_order(&mut over);
+        assert_eq!(over.map(|c| c.2), [1, 2]);
     }
 
     /// The sweep lets host copies of textures go for the card's own shortage:

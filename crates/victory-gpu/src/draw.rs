@@ -2569,6 +2569,10 @@ impl State {
         // cut nor refused for the card (`resource::card_short_on`).
         let card_short = crate::resource::card_short_on();
         let (mut pool_free, mut pool_hole) = if card_short { crate::pool::texture_free() } else { (0, 0) };
+        // While the card's fit holds copies to a side, that room is left
+        // free: the fit's cuts made it, and a block emptied gives the card
+        // its memory back (`host::budget::fit_holds_pool_room`).
+        let hold_pool_room = crate::host::budget::fit_holds_pool_room();
         let mut refused = 0;
         // Room again: the slots held back while the card was full are due
         // now (`full_card_pass`); in the band, once copies may have more
@@ -2724,6 +2728,12 @@ impl State {
                         }
                         fits
                     });
+            let fits = if fits && hold_pool_room {
+                crate::host::budget::fit_count(crate::host::budget::FitCount::PoolRoomHeld, 0);
+                false
+            } else {
+                fits
+            };
             if fits {
                 crate::resource::POOL_WHOLE.fetch_add(1, Ordering::Relaxed);
             }

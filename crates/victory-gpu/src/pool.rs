@@ -830,6 +830,13 @@ pub(crate) fn report_texture_room() -> Option<u64> {
     try_lock(&TEXTURES).map(|pool| (pool.blocks() as u64 * pool.block).saturating_sub(HELD.load(Ordering::Relaxed)))
 }
 
+/// For the run report: the bytes of the pieces host copies of textures hold
+/// in the blocks of textures now (they give the card nothing back until a
+/// whole block is empty).
+pub(crate) fn report_texture_held() -> u64 {
+    HELD.load(Ordering::Relaxed)
+}
+
 /// A mapped upload buffer's memory.
 #[derive(Clone)]
 struct Upload(ID3D12Resource, *mut u8);

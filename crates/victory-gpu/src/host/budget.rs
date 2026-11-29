@@ -34,6 +34,11 @@
 //!   card's, until it is back under 90 % ([`relief_next`],
 //!   `VICTORY_CARD_RELIEF`): the system never refuses the card's memory, it
 //!   moves what is past the budget into the PC's.
+//! - the fit ([`fit_next`], `VICTORY_CARD_FIT`), at the same look: with the
+//!   card's use past 98 % of its budget, host copies of textures the title
+//!   fills are held to a side that halves while the card stays there, and
+//!   the sweep cuts those above it down until the card is back under 94 %;
+//!   the side doubles again after ten looks under 90 %.
 //!
 //! `VICTORY_BUDGET=0`: none of it, as before: the commit guard asks the system
 //! itself, [`relieve`] is the emergency trim (`super::emergency_trim`), and
@@ -455,6 +460,326 @@ fn card_tend(need: u64, budget: u64) -> u64 {
 /// Looks at which blocks the compaction emptied went (for the log).
 static COMPACTED: AtomicU64 = AtomicU64::new(0);
 
+// ---------------------------------------------------------------------------
+// The fit: the card held to its budget by the textures the title fills.
+
+/// Whether the card is held to its budget by the host copies of textures the
+/// title fills, and how (`VICTORY_CARD_FIT`): on unless `0` (as before: only
+/// the relief, which lets go of what is idle); `own` cuts only copies of their
+/// own memory and leaves the blocks of textures as they are.
+///
+/// Every other kind of ours on the card has the PC's memory for its
+/// alternative, which shaders then read over the bus: render targets, card
+/// copies of title buffers, cells of sparse windows, the arenas of title
+/// memory by address. Host copies of textures the title fills are the one
+/// kind that can take less of the card and still show the title's texture:
+/// with fewer levels. On a card of 8 GB, after a scene loaded, the copies
+/// held 3.7 GB, made while the card had room, and the kinds made after them
+/// took the card 1.3 to 1.7 GB past its budget for the rest of the run; the
+/// relief cut 332 copies (228 MB) in 517 s, only those idle, and the system
+/// moved the rest of what was past the budget into the PC's memory: the
+/// title's draws and dispatches took 2.6 times as long. With the fit, the
+/// textures give way as the others come: largest first, to a side that
+/// halves while the card stays past its line ([`fit_next`]).
+///
+/// With the switch on (not `own`), a copy in a block of textures is cut too
+/// while the compaction acts (`crate::pool::compacting`: cut, it gives back
+/// nothing until its block is empty), at most [`FIT_BLOCKS_PCT`] of the
+/// budget a look, and the texture pass makes no copy whole in the room the
+/// blocks have free while the side is bounded, so that the room cuts leave
+/// lets blocks empty ([`fit_holds_pool_room`]).
+fn fit_mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| fit_mode_of(std::env::var("VICTORY_CARD_FIT").ok().as_deref()))
+}
+
+/// The fit's modes: off, copies of their own memory only, and those and the
+/// copies in blocks of textures.
+const FIT_OFF: u8 = 0;
+const FIT_OWN: u8 = 1;
+const FIT_ALL: u8 = 2;
+
+/// [`fit_mode`] of what `VICTORY_CARD_FIT` says.
+fn fit_mode_of(set: Option<&str>) -> u8 {
+    match set.map(str::trim) {
+        Some("0") => FIT_OFF,
+        Some("own") => FIT_OWN,
+        _ => FIT_ALL,
+    }
+}
+
+/// The least side the fit holds copies to (`VICTORY_CARD_FIT_SIDE`, texels a
+/// side of a copy's first level: 512 unless set, a power of two from 64 to
+/// 2048, rounded down): halving stops there however long the card stays past
+/// its line.
+fn fit_least() -> u64 {
+    static LEAST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *LEAST.get_or_init(|| fit_least_of(std::env::var("VICTORY_CARD_FIT_SIDE").ok().as_deref()))
+}
+
+/// [`fit_least`] of what the switch says.
+fn fit_least_of(set: Option<&str>) -> u64 {
+    match set.and_then(|v| v.trim().parse::<u64>().ok()) {
+        Some(side) => 1 << side.clamp(64, FIT_SIDES[0]).ilog2(),
+        None => 512,
+    }
+}
+
+/// The frames a copy must have gone without a use before the fit cuts it
+/// (`VICTORY_CARD_FIT_FRAMES`, 4; 0: also one asked for in this frame). A
+/// copy a list holds is never cut, and one cut goes on showing in its slots
+/// until the copy made in its place has been uploaded.
+pub(crate) fn fit_frames() -> u64 {
+    static FRAMES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *FRAMES.get_or_init(|| {
+        std::env::var("VICTORY_CARD_FIT_FRAMES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(4)
+    })
+}
+
+/// Of the card's budget, in hundredths: the use from which the card is past
+/// the fit's line ([`fit_next`]), the use its cuts bring the card down to
+/// ([`fit_need`]), and the use under which its side grows back.
+const FIT_OVER_PCT: u64 = 98;
+const FIT_TO_PCT: u64 = 94;
+const FIT_BACK_PCT: u64 = 90;
+
+/// The sides the fit holds copies to, from its first bound on (halved
+/// further down to [`fit_least`]).
+const FIT_SIDES: [u64; 3] = [2048, 1024, 512];
+
+/// Looks still past the line before the side halves, and looks under the
+/// back line before it doubles: a cut gives its bytes back only when the
+/// copy made in its place has been uploaded and the old one let go (a second
+/// and more), and a side grown back fills the card again.
+const FIT_STEP_LOOKS: u32 = 3;
+const FIT_GROW_LOOKS: u32 = 10;
+
+/// Of the card's budget, in hundredths, the most bytes of copies in blocks
+/// of textures the fit cuts at one look ([`fit_mode`]): each is uploaded
+/// again and gives nothing back by itself.
+const FIT_BLOCKS_PCT: u64 = 2;
+
+/// Where the fit stands: the most texels a side of a copy's first level
+/// (`u64::MAX`: no bound), and the looks past its line and under its back
+/// line since the side last changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Fit {
+    pub(crate) side: u64,
+    over: u32,
+    under: u32,
+}
+
+impl Fit {
+    pub(crate) const FREE: Fit = Fit { side: u64::MAX, over: 0, under: 0 };
+}
+
+/// The fit after a look at the card's memory `card` (budget and use) when it
+/// stood at `was`, with `least` the least side ([`fit_least`]): past
+/// [`FIT_OVER_PCT`] of the budget the side is bounded at [`FIT_SIDES`]'
+/// first, and halves after every [`FIT_STEP_LOOKS`] looks still past it,
+/// down to `least`; under [`FIT_BACK_PCT`] it doubles after every
+/// [`FIT_GROW_LOOKS`] looks, to no bound past the first; in between it
+/// stays. The budget not known: no bound.
+pub(crate) fn fit_next(was: Fit, card: [u64; 2], least: u64) -> Fit {
+    if card[0] == 0 {
+        return Fit::FREE;
+    }
+    if past(card, FIT_OVER_PCT) {
+        if was.side == u64::MAX {
+            return Fit { side: FIT_SIDES[0].max(least), over: 0, under: 0 };
+        }
+        let over = was.over + 1;
+        if over >= FIT_STEP_LOOKS && was.side / 2 >= least {
+            return Fit { side: was.side / 2, over: 0, under: 0 };
+        }
+        return Fit { side: was.side, over: over.min(FIT_STEP_LOOKS), under: 0 };
+    }
+    if was.side != u64::MAX && !past(card, FIT_BACK_PCT) {
+        let under = was.under + 1;
+        if under >= FIT_GROW_LOOKS {
+            let side = if was.side >= FIT_SIDES[0] { u64::MAX } else { was.side * 2 };
+            return Fit { side, over: 0, under: 0 };
+        }
+        return Fit { side: was.side, over: 0, under };
+    }
+    Fit { side: was.side, over: 0, under: 0 }
+}
+
+/// The bytes the fit's cuts are to give back after a look at `card` (budget
+/// and use) with its side bounded: what brings the card under
+/// [`FIT_TO_PCT`] of its budget, less `pending`, the bytes cut since the two
+/// looks before (the system counts them until the copies made in their place
+/// have been uploaded and the old ones let go). 0 with the budget not known.
+pub(crate) fn fit_need(card: [u64; 2], pending: u64) -> u64 {
+    let [budget, used] = card;
+    if budget == 0 {
+        return 0;
+    }
+    let line = (u128::from(budget) * u128::from(FIT_TO_PCT) / 100) as u64;
+    used.saturating_sub(line).saturating_sub(pending)
+}
+
+/// The bytes a cut of a copy of `had` bytes gives back at least: it keeps
+/// at most a quarter of them (the side is at least halved).
+pub(crate) fn fit_gives(had: u64) -> u64 {
+    had - had / 4
+}
+
+/// The fit's side now ([`Fit::side`]; `u64::MAX`: no bound), the bytes of
+/// copies of their own memory still to cut at this look, those of copies in
+/// blocks it may still cut, and the bytes it cut since the last look and in
+/// the look before.
+static FIT_SIDE: AtomicU64 = AtomicU64::new(u64::MAX);
+static FIT_NEED: AtomicU64 = AtomicU64::new(0);
+static FIT_BLOCKS: AtomicU64 = AtomicU64::new(0);
+static FIT_CUT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static FIT_STATE: std::sync::Mutex<Fit> = std::sync::Mutex::new(Fit::FREE);
+
+/// The most texels a side of the first level of a host copy of a texture
+/// the title fills, as the fit holds it now (`u64::MAX`: no bound; never
+/// with the fit or the governor off).
+pub(crate) fn fit_side() -> u64 {
+    FIT_SIDE.load(Ordering::Relaxed)
+}
+
+/// Whether the texture pass makes no copy whole in the room the blocks of
+/// textures have free (`crate::resource::fits_pool`): while the fit's side is
+/// bounded, unless it cuts copies of their own memory only ([`fit_mode`]).
+pub(crate) fn fit_holds_pool_room() -> bool {
+    fit_side() != u64::MAX && fit_mode() == FIT_ALL
+}
+
+/// What the sweep may cut now for the fit: the bytes of copies of their own
+/// memory, and of copies in blocks of textures, still to give back at this
+/// look.
+pub(crate) fn fit_wants() -> [u64; 2] {
+    [FIT_NEED.load(Ordering::Relaxed), FIT_BLOCKS.load(Ordering::Relaxed)]
+}
+
+/// The sweep cut a copy of `had` bytes for the fit, in a block of textures
+/// (`pooled`) or of its own memory: counted against what this look wants.
+pub(crate) fn fit_took(pooled: bool, had: u64) {
+    let wanted = if pooled { &FIT_BLOCKS } else { &FIT_NEED };
+    let gives = if pooled { had } else { fit_gives(had) };
+    let _ = wanted.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| Some(n.saturating_sub(gives)));
+    if !pooled {
+        FIT_CUT[0].fetch_add(gives, Ordering::Relaxed);
+    }
+    let (copies, bytes) =
+        if pooled { (FitCount::CutInBlocks, FitCount::CutInBlocksBytes) } else { (FitCount::CutOwn, FitCount::CutOwnBytes) };
+    FIT_COUNTS[copies as usize].fetch_add(1, Ordering::Relaxed);
+    FIT_COUNTS[bytes as usize].fetch_add(had, Ordering::Relaxed);
+}
+
+/// What the fit did since the start, for the run report (`[memory.fit]`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+pub(crate) enum FitCount {
+    /// Looks with the side bounded.
+    Looks,
+    /// The least side it came to (`u64::MAX`: never bounded).
+    Least,
+    /// Times the side halved (the first bound with them) and doubled.
+    Down,
+    Up,
+    /// Copies of their own memory cut and their bytes before; the same in
+    /// blocks of textures.
+    CutOwn,
+    CutOwnBytes,
+    CutInBlocks,
+    CutInBlocksBytes,
+    /// Copies above the side not cut: used within the last frames
+    /// ([`fit_frames`]); in a block of textures (with blocks not cut, or the
+    /// look's share of them cut already); refused by the cut (a list holds
+    /// them, or they cannot be made again with fewer levels).
+    HeldInUse,
+    HeldInBlocks,
+    HeldInBlocksBytes,
+    Refused,
+    /// Copies the texture pass did not make whole in the blocks' room
+    /// ([`fit_holds_pool_room`]), and new copies made with fewer levels for
+    /// the fit's side.
+    PoolRoomHeld,
+    MadeAtSide,
+}
+
+const FIT_COUNTS_N: usize = FitCount::MadeAtSide as usize + 1;
+static FIT_COUNTS: [AtomicU64; FIT_COUNTS_N] = {
+    let mut counts = [const { AtomicU64::new(0) }; FIT_COUNTS_N];
+    counts[FitCount::Least as usize] = AtomicU64::new(u64::MAX);
+    counts
+};
+
+/// One more of `what` (`bytes` for a count with bytes beside it).
+pub(crate) fn fit_count(what: FitCount, bytes: u64) {
+    FIT_COUNTS[what as usize].fetch_add(1, Ordering::Relaxed);
+    if what == FitCount::HeldInBlocks {
+        FIT_COUNTS[FitCount::HeldInBlocksBytes as usize].fetch_add(bytes, Ordering::Relaxed);
+    }
+}
+
+/// For the run report: [`FitCount`]s in their order, the least side 0 while
+/// it was never bounded (`None` with the fit or the governor off).
+pub(crate) fn fit_counts() -> Option<[u64; FIT_COUNTS_N]> {
+    (on() && fit_mode() != FIT_OFF).then(|| {
+        let mut counts = FIT_COUNTS.each_ref().map(|n| n.load(Ordering::Relaxed));
+        if counts[FitCount::Least as usize] == u64::MAX {
+            counts[FitCount::Least as usize] = 0;
+        }
+        counts
+    })
+}
+
+/// At a look ([`look`]): the fit's next side by the card's memory `card`,
+/// and what the sweep is to cut until the next look.
+fn fit_look(card: [u64; 2]) {
+    let mut state = FIT_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let was = *state;
+    let now = fit_next(was, card, fit_least());
+    *state = now;
+    drop(state);
+    FIT_SIDE.store(now.side, Ordering::Relaxed);
+    // What was cut since the last look, and in the look before it.
+    let since = FIT_CUT[0].swap(0, Ordering::Relaxed);
+    let pending = since + FIT_CUT[1].swap(since, Ordering::Relaxed);
+    let bounded = now.side != u64::MAX;
+    let need = if bounded { fit_need(card, pending) } else { 0 };
+    FIT_NEED.store(need, Ordering::Relaxed);
+    let blocks =
+        if bounded && fit_mode() == FIT_ALL && crate::pool::compacting() { need.min(card[0] / 100 * FIT_BLOCKS_PCT) } else { 0 };
+    FIT_BLOCKS.store(blocks, Ordering::Relaxed);
+    if bounded {
+        FIT_COUNTS[FitCount::Looks as usize].fetch_add(1, Ordering::Relaxed);
+        FIT_COUNTS[FitCount::Least as usize].fetch_min(now.side, Ordering::Relaxed);
+    }
+    if now.side != was.side {
+        let down = now.side < was.side;
+        FIT_COUNTS[if down { FitCount::Down } else { FitCount::Up } as usize].fetch_add(1, Ordering::Relaxed);
+        let n = FIT_TOLD.fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 8 || n.is_power_of_two() {
+            tracing::info!(
+                times = n,
+                side = if bounded { now.side } else { 0 },
+                card_mb = card[1] / MIB,
+                card_budget_mb = card[0] / MIB,
+                to_cut_mb = need / MIB,
+                "the card's fit: host copies of textures the title fills {} (VICTORY_CARD_FIT=0: not held to the card's \
+                 budget; VICTORY_CARD_FIT_SIDE, VICTORY_CARD_FIT_FRAMES)",
+                if !bounded {
+                    "have no bound again"
+                } else if down {
+                    "are held to fewer texels a side; those above it are cut, the largest first"
+                } else {
+                    "may have more texels a side again"
+                }
+            );
+        }
+    }
+}
+
+/// Changes of the fit's side said (for the log).
+static FIT_TOLD: AtomicU64 = AtomicU64::new(0);
+
 /// Reliefs of the card that let go of something at once (for the log).
 static CARD_TENDED: AtomicU64 = AtomicU64::new(0);
 
@@ -495,6 +820,9 @@ pub(crate) fn look() {
             RELIEVED[0].fetch_add(1, Ordering::Relaxed);
             RELIEVED[1].fetch_add(freed, Ordering::Relaxed);
         }
+    }
+    if fit_mode() != FIT_OFF {
+        fit_look(s.card);
     }
     let now = level_of(&s, &lines());
     crate::runreport::governor_look(&s, now);
@@ -954,6 +1282,98 @@ mod tests {
         assert!(card_has_room(None, 1 << 40, 97));
         assert!(card_has_room(Some([7168 * MIB, GIB, 7 * GIB, GIB]), 64 * MIB, 97));
         assert!(!card_has_room(Some([7168 * MIB, 7 * GIB, 7 * GIB, GIB]), 64 * MIB, 97));
+    }
+
+    /// The fit bounds the side once the card is past 98 % of its budget,
+    /// halves it after every three looks still past it down to the least
+    /// side, holds it between 90 and 98 %, and doubles it after every ten
+    /// looks under 90 %, to no bound past 2048.
+    #[test]
+    fn the_fit_halves_its_side_while_over_and_doubles_it_under_the_back_line() {
+        let budget = 6935 * MIB;
+        let at = |pct: u64| [budget, budget / 100 * pct];
+        let mut fit = Fit::FREE;
+        // Under the line: no bound, however long.
+        for _ in 0..30 {
+            fit = fit_next(fit, at(97), 512);
+            assert_eq!(fit, Fit::FREE);
+        }
+        // Past it (the run that showed it: 8,202 MB in use of 6,935).
+        fit = fit_next(fit, [budget, 8202 * MIB], 512);
+        assert_eq!(fit.side, 2048);
+        let mut sides = Vec::new();
+        for _ in 0..12 {
+            fit = fit_next(fit, at(118), 512);
+            sides.push(fit.side);
+        }
+        assert_eq!(sides, [2048, 2048, 1024, 1024, 1024, 512, 512, 512, 512, 512, 512, 512]);
+        // A least side of 256 goes one step further; of 2048, none.
+        let mut low = Fit { side: 512, over: 0, under: 0 };
+        for _ in 0..3 {
+            low = fit_next(low, at(101), 256);
+        }
+        assert_eq!(low.side, 256);
+        let mut high = Fit::FREE;
+        for _ in 0..10 {
+            high = fit_next(high, at(101), 2048);
+        }
+        assert_eq!(high.side, 2048);
+        // Between the back line and the line: held, and the counts begin anew.
+        for _ in 0..30 {
+            fit = fit_next(fit, at(95), 512);
+            assert_eq!(fit, Fit { side: 512, over: 0, under: 0 });
+        }
+        // Under 90 %: doubles every ten looks, then no bound.
+        let mut sides = Vec::new();
+        for _ in 0..40 {
+            fit = fit_next(fit, at(80), 512);
+            sides.push(fit.side);
+        }
+        assert_eq!(sides[8], 512);
+        assert_eq!(sides[9], 1024);
+        assert_eq!(sides[19], 2048);
+        assert_eq!(sides[29], u64::MAX);
+        assert_eq!(sides[39], u64::MAX);
+        // A look past the line in between begins the count under it anew.
+        let mut fit = Fit { side: 1024, over: 0, under: 9 };
+        fit = fit_next(fit, at(99), 512);
+        assert_eq!((fit.side, fit.under), (1024, 0));
+        // Not known: no bound.
+        assert_eq!(fit_next(Fit { side: 512, over: 2, under: 0 }, [0, 9 << 30], 512), Fit::FREE);
+    }
+
+    /// The fit cuts what brings the card under 94 % of its budget, less
+    /// what it cut in the two looks before; a cut gives back three quarters
+    /// of a copy at least.
+    #[test]
+    fn the_fit_cuts_down_to_its_line_less_what_is_pending() {
+        let budget = 6935 * MIB;
+        let line = budget * 94 / 100;
+        assert_eq!(fit_need([budget, 8202 * MIB], 0), 8202 * MIB - line);
+        assert_eq!(fit_need([budget, 8202 * MIB], 300 * MIB), 8202 * MIB - line - 300 * MIB);
+        assert_eq!(fit_need([budget, 8202 * MIB], 8 << 30), 0);
+        assert_eq!(fit_need([budget, line], 0), 0);
+        assert_eq!(fit_need([budget, line - 1], 0), 0);
+        assert_eq!(fit_need([0, 8 << 30], 0), 0);
+        assert_eq!(fit_gives(16 * MIB), 12 * MIB);
+        assert_eq!(fit_gives(0), 0);
+        assert_eq!(fit_gives(3), 3);
+    }
+
+    /// The switches: on unless `0`, `own` for copies of their own memory
+    /// alone; the least side a power of two from 64 to 2048, 512 unless set.
+    #[test]
+    fn the_fits_switches_read_as_documented() {
+        assert_eq!(fit_mode_of(None), FIT_ALL);
+        assert_eq!(fit_mode_of(Some("1")), FIT_ALL);
+        assert_eq!(fit_mode_of(Some(" 0 ")), FIT_OFF);
+        assert_eq!(fit_mode_of(Some("own")), FIT_OWN);
+        assert_eq!(fit_least_of(None), 512);
+        assert_eq!(fit_least_of(Some("not a number")), 512);
+        assert_eq!(fit_least_of(Some("1024")), 1024);
+        assert_eq!(fit_least_of(Some("1000")), 512);
+        assert_eq!(fit_least_of(Some("8")), 64);
+        assert_eq!(fit_least_of(Some("99999")), 2048);
     }
 
     /// The words of a sample are the sample.
