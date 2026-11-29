@@ -815,11 +815,125 @@ fn early_out_continuation(p: &Program, b: usize) -> Option<usize> {
     let Exit::Branch { taken, not_taken } = p.blocks[b].exit else {
         return None;
     };
-    match p.blocks[b].insts.last()?.name() {
-        "s_cbranch_execz" if ends_program(p, taken) => Some(not_taken),
-        "s_cbranch_execnz" if far_forms() && far_jump_to_end(p, not_taken) => Some(taken),
-        _ => None,
+    let next = match p.blocks[b].insts.last()?.name() {
+        "s_cbranch_execz" if ends_program(p, taken) => not_taken,
+        "s_cbranch_execnz" if far_forms() && far_jump_to_end(p, not_taken) => taken,
+        _ => return None,
+    };
+    // (the rest of the program is what the lanes that leave would walk with EXEC clear)
+    let mut rest = vec![false; p.blocks.len()];
+    let mut stack = vec![next];
+    while let Some(x) = stack.pop() {
+        if !std::mem::replace(&mut rest[x], true) {
+            stack.extend(p.blocks[x].exit.successors());
+        }
     }
+    (!(skip_loops() && endless_with_exec_clear(p, &rest))).then_some(next)
+}
+
+/// Whether [`without_early_outs`] and [`without_skips`] keep an early-out or a skip whose
+/// region holds a loop that a wave with EXEC clear would never leave
+/// ([`endless_with_exec_clear`]): on unless `VICTORY_WAVE_SKIP_LOOPS=0` (such a branch is then
+/// left out as before, and a wave the console would have sent past the region goes round that
+/// loop up to the loop limit, where its lanes are cut: a tiled compute program's tiles with
+/// no lane in them did so every frame, and the stores after the loop were lost).
+fn skip_loops() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WAVE_SKIP_LOOPS").is_none_or(|v| v != "0"))
+}
+
+/// Whether a wave whose EXEC is clear when it enters `region` (blocks) could go round a loop
+/// of it for ever, whatever its scalars hold: a cycle of the region along the ways such a wave
+/// goes. The console never runs such code with EXEC clear (the branch that skips it is taken
+/// then), so leaving that branch out must not make the wave run it. With EXEC clear:
+/// - `s_cbranch_execz` is taken and `s_cbranch_execnz` is not;
+/// - SCC that an `s_and_saveexec` (or `andn2`), or an AND with EXEC, may have written is
+///   clear ("some lane is left"), so `s_cbranch_scc0` on it is taken and `scc1` is not. The
+///   compiler's `if` inside a loop leaves its SCC to a loop test after the join: with no
+///   lane, the skip brings the clear SCC of the `s_and_saveexec` to a test that goes round
+///   while SCC is clear (`do { if (any) ...; } while (!done)`, `done` set inside the `if`).
+///
+/// A branch on anything else may go either way: a cycle through it may end, and is not one.
+fn endless_with_exec_clear(p: &Program, region: &[bool]) -> bool {
+    let n = p.blocks.len();
+    // what writes each value (instructions), and each phi's arguments
+    let mut defs: std::collections::HashMap<Value, &Inst> = Default::default();
+    let mut phis: std::collections::HashMap<Value, &[Value]> = Default::default();
+    for block in &p.blocks {
+        for phi in &block.phis {
+            phis.insert(phi.value, &phi.args);
+        }
+        for inst in &block.insts {
+            for w in &inst.writes {
+                defs.insert(w.1, inst);
+            }
+        }
+    }
+    let clears = |inst: &Inst| {
+        let name = inst.name();
+        name.starts_with("s_and_saveexec_b")
+            || name.starts_with("s_andn2_saveexec_b")
+            || matches!(name, "s_and_b32" | "s_and_b64") && inst.read(Reg::S(EXEC)).is_some()
+    };
+    // whether SCC value `v` may be one such an instruction wrote (through joins)
+    let clear_scc = |v: Value| {
+        let (mut seen, mut stack) = (std::collections::HashSet::new(), vec![v]);
+        while let Some(x) = stack.pop() {
+            if !seen.insert(x) {
+                continue;
+            }
+            if let Some(args) = phis.get(&x) {
+                stack.extend(args.iter().copied());
+            } else if defs.get(&x).is_some_and(|i| clears(i)) {
+                return true;
+            }
+        }
+        false
+    };
+    // the one way a wave with EXEC clear leaves each block, where it is known
+    let way: Vec<Option<usize>> = (0..n)
+        .map(|b| {
+            if !region[b] {
+                return None;
+            }
+            let next = match p.blocks[b].exit {
+                Exit::Jump(t) => t,
+                Exit::Branch { taken, not_taken } => {
+                    let last = p.blocks[b].insts.last()?;
+                    match last.name() {
+                        "s_cbranch_execz" => taken,
+                        "s_cbranch_execnz" => not_taken,
+                        n @ ("s_cbranch_scc0" | "s_cbranch_scc1") if last.read(Reg::Scc).is_some_and(&clear_scc) => {
+                            if n == "s_cbranch_scc0" { taken } else { not_taken }
+                        }
+                        _ => return None,
+                    }
+                }
+                Exit::End | Exit::Indirect => return None,
+            };
+            region[next].then_some(next)
+        })
+        .collect();
+    // a cycle of those ways (each block has one way at most)
+    let mut state = vec![0u8; n]; // 0 not seen, 1 on the current walk, 2 done
+    for start in 0..n {
+        let mut walk = Vec::new();
+        let mut x = Some(start);
+        while let Some(b) = x {
+            match state[b] {
+                1 => return true,
+                2 => break,
+                _ => {}
+            }
+            state[b] = 1;
+            walk.push(b);
+            x = way[b];
+        }
+        for b in walk {
+            state[b] = 2;
+        }
+    }
+    false
 }
 
 /// As [`without_early_outs`], and also without the branches that only skip a
@@ -943,6 +1057,10 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
         // together with an outer one) change nothing in that: the lanes that would have
         // skipped arrive from the region instead, with the same scalars.
         if !deep && join.preds.iter().any(|&q| q != b && !inside[q]) {
+            return None;
+        }
+        // nor a loop a wave with no lane left would never leave (`VICTORY_WAVE_SKIP_LOOPS`)
+        if skip_loops() && endless_with_exec_clear(p, &inside) {
             return None;
         }
         Some(inside)
@@ -1863,6 +1981,57 @@ mod tests {
         let idle = skip(&[SET, USE], &[0xBEFE_0406, 0xBEFE_040C, 0x7E04_0200]);
         assert!(without_skips(&idle, false).is_none());
         assert_eq!(skips(&without_skips(&idle, true).expect("left out")), 0);
+    }
+
+    /// A loop as the compiler writes `do { if (lanes in s[74:75]) { done = s25 >= s24; ... } }
+    /// while (!done)`: the `if`'s skip brings the clear SCC of its `s_and_saveexec` to the
+    /// loop test, which goes round on `back` (`s_cbranch_scc0`, or `scc1` for a loop that a
+    /// wave with no lane leaves).
+    fn loop_of_an_if(back: u32) -> [u32; 7] {
+        [
+            0x8119_8119, // L: s_add_i32 s25, s25, 1
+            0xBE82_244A, // s_and_saveexec_b64 s[2:3], s[74:75]
+            0xBF88_0002, // s_cbranch_execz J
+            0xBF03_1819, // s_cmp_ge_i32 s25, s24
+            0x7E02_0280, // v_mov_b32 v1, 0
+            0xBEFE_0402, // J: s_mov_b64 exec, s[2:3]
+            back | 0xFFF9, // s_cbranch_scc0/scc1 L
+        ]
+    }
+
+    const SCC0: u32 = 0xBF84_0000;
+    const SCC1: u32 = 0xBF85_0000;
+
+    #[test]
+    fn a_skip_around_a_loop_a_wave_without_lanes_never_leaves_is_kept() {
+        // the skip of an `if` around the loop: left out, a wave with no lane would walk the
+        // loop with EXEC clear and go round it for ever (the console skips it)
+        let endless = skip(&loop_of_an_if(SCC0), &[]);
+        assert_eq!(skips(&endless), 2, "the outer skip and the loop's own");
+        assert!(without_skips(&endless, false).is_none());
+        assert!(without_skips(&endless, true).is_none());
+        // a loop such a wave leaves (round while SCC is set): the outer skip is left out,
+        // the loop's own stays (its SCC reaches the test)
+        let ends = skip(&loop_of_an_if(SCC1), &[]);
+        assert_eq!(skips(&without_skips(&ends, false).expect("left out")), 1);
+        assert_eq!(skips(&without_skips(&ends, true).expect("left out")), 1);
+    }
+
+    #[test]
+    fn an_early_out_before_a_loop_a_wave_without_lanes_never_leaves_is_kept() {
+        let program = |back: u32| {
+            let mut w = vec![
+                0x7D88_0000, // v_cmp_gt_u32 vcc, s0, v0
+                0xBE8C_246A, // s_and_saveexec_b64 s[12:13], vcc
+                0xBF88_0007, // s_cbranch_execz E
+            ];
+            w.extend_from_slice(&loop_of_an_if(back));
+            w.push(S_ENDPGM); // E
+            build_words(&w, true)
+        };
+        assert!(without_early_outs(&program(SCC0)).is_none());
+        assert!(without_skips(&program(SCC0), true).is_none());
+        assert!(without_early_outs(&program(SCC1)).is_some());
     }
 
     #[test]

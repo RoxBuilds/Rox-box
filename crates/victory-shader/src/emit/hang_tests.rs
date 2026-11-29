@@ -374,7 +374,85 @@ fn made_up_run(
             }
             best = best.min(start.elapsed());
         }
+        // the first dwords of the buffer root views write (the count of cut lanes among them)
+        // for `LAST_WRITTEN`
+        let bytes = 4 * u64::from(super::LOOP_CUTS);
+        let back = make(D3D12_HEAP_TYPE_READBACK, bytes, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST)?;
+        let alloc: ID3D12CommandAllocator = dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).map_err(text)?;
+        let list: ID3D12GraphicsCommandList =
+            dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).map_err(text)?;
+        list.CopyBufferRegion(&back, 0, &written, 0, bytes);
+        list.Close().map_err(text)?;
+        queue.ExecuteCommandLists(&[Some(list.cast().map_err(text)?)]);
+        queue.Signal(&fence, 3).map_err(text)?;
+        let start = Instant::now();
+        while fence.GetCompletedValue() < 3 {
+            if start.elapsed() > patience {
+                return Err(format!("the read back is not done after {patience:?}"));
+            }
+            std::thread::yield_now();
+        }
+        let mut p = std::ptr::null_mut();
+        back.Map(0, None, Some(&mut p)).map_err(text)?;
+        let words = std::slice::from_raw_parts(p.cast::<u32>(), super::LOOP_CUTS as usize).to_vec();
+        back.Unmap(0, None);
+        LAST_WRITTEN.set(words);
         Ok(best)
+    }
+}
+
+thread_local! {
+    /// The first [`super::LOOP_CUTS`] dwords of the buffer that root views write after the
+    /// last [`made_up_run`] on this thread (both of its dispatches): the buffer of cut loops
+    /// among them (`super::loop_cut_slot`).
+    static LAST_WRITTEN: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// How many lanes of `groups` thread groups of each program of the folder `VICTORY_CENSUS_DIR`
+/// (those whose names hold one of the comma-separated parts in `VICTORY_CENSUS_ONLY`) leave it
+/// at the loop limit (`VICTORY_LOOP_CUTS`) in a made-up run ([`made_up_run`], fill 0, root
+/// constants `VICTORY_HANG_CONSTANTS`), groups `VICTORY_HANG_GROUPS` (64), two dispatches. A
+/// line a program. Not run unless asked for (`--ignored`): it runs programs on the card.
+#[test]
+#[ignore = "a measurement: needs VICTORY_CENSUS_DIR, a folder of containers"]
+fn how_many_lanes_a_folder_of_containers_cuts() {
+    let Some(dir) = std::env::var_os("VICTORY_CENSUS_DIR") else {
+        eprintln!("VICTORY_CENSUS_DIR is not set; nothing run");
+        return;
+    };
+    let constants = std::env::var("VICTORY_HANG_CONSTANTS").ok().map_or(0, |v| u32::from_str_radix(v.trim().trim_start_matches("0x"), 16).unwrap_or(0));
+    let groups = std::env::var("VICTORY_HANG_GROUPS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(64u32);
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(host) = Host::new(false) else {
+        eprintln!("no SM 6.6 hardware device; not run");
+        return;
+    };
+    for path in containers(&dir) {
+        let name = path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+        let bytes = std::fs::read(&path).expect("a container");
+        let made = match made_up_translation(&bytes) {
+            Ok(m) if m.shader.stage == crate::native::HwStage::Cs => m,
+            Ok(_) => continue,
+            Err(e) => {
+                eprintln!("{name}\terr {e}");
+                continue;
+            }
+        };
+        let container = crate::Container::parse(&bytes).expect("a container");
+        let part = container.part(crate::FourCC::DXIL).or(container.part(crate::FourCC::ACCC)).expect("a DXIL part");
+        let code = crate::native_programs(part.data).expect("native code").into_iter().find(|n| n.stage == crate::native::HwStage::Cs).expect("compute").code;
+        let slot = super::loop_cut_slot(&code) as usize;
+        let shape = [groups.min(256), groups.div_ceil(256), 1];
+        match made_up_run(&host, &made.shader, &made.views, &[[0; 4]; 4], &[constants], shape, Duration::from_secs(2)) {
+            Ok(took) => {
+                let cut = LAST_WRITTEN.with_borrow(|w| w.get(slot).copied().unwrap_or(0));
+                eprintln!("{name}\tgroups={} cut lanes={cut} ms={:.3} dxil={:016x} form={}", shape[0] * shape[1] * 2, took.as_secs_f64() * 1e3, made.key, made.form);
+            }
+            Err(e) => {
+                eprintln!("{name}\tstopped: {e}");
+                break;
+            }
+        }
     }
 }
 

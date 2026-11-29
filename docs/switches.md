@@ -4,7 +4,7 @@ Every `VICTORY_*` environment variable the source reads. This file is generated 
 
 To add a switch, write it in the code (`switch::on`, `toggled!` or a value read), describe it in a comment directly above the read, and run `cargo xtask switches`. `cargo xtask switches --check` (and `cargo test`) fail when this file is stale. `scripts\play.ps1` clears every other `VICTORY_*` variable; see [ARCHITECTURE.md](../ARCHITECTURE.md#configuration-and-switches).
 
-530 switches: 9 paths, 22 in `victory`, 6 in `victory-core`, 1 in `victory-formats`, 402 in `victory-gpu`, 34 in `victory-hle`, 9 in `victory-loader`, 47 in `victory-shader`.
+531 switches: 9 paths, 22 in `victory`, 6 in `victory-core`, 1 in `victory-formats`, 402 in `victory-gpu`, 34 in `victory-hle`, 9 in `victory-loader`, 48 in `victory-shader`.
 
 How to read the tables:
 
@@ -581,6 +581,7 @@ Folders and files, also settable under `[paths]` in `victory.toml` (the environm
 | `VICTORY_WAVE_SERIAL` | value<br>shader cache key |  |  | `crates/victory-shader/src/emit/mod.rs` |
 | `VICTORY_WAVE_SERIAL_ARRAYS` | value<br>shader cache key |  | The most arrays of 64 a lane-serial program may keep in its thread's memory (\[`Lower::serial`\]): `VICTORY_WAVE_SERIAL_ARRAYS`, 1,024 unless set (256 KiB a thread). | `crates/victory-shader/src/emit/lower.rs` |
 | `VICTORY_WAVE_SERIAL_UNROLL` | value<br>shader cache key |  | The count of lanes less the top bit of the group's id (which is clear: a dispatch has at most 65,535 groups a side), so that the host's compiler does not know how often the loops over the lanes run. Knowing it, NVIDIA's unrolls them: the pipeline of one compute program with hundreds of such loops took a 32-lane GPU minutes to make, and a seventh of that with this... | `crates/victory-shader/src/emit/bitcode/serial.rs` |
+| `VICTORY_WAVE_SKIP_LOOPS` | value<br>shader cache key |  | Whether \[`without_early_outs`\] and \[`without_skips`\] keep an early-out or a skip whose region holds a loop that a wave with EXEC clear would never leave (\[`endless_with_exec_clear`\]): on unless `VICTORY_WAVE_SKIP_LOOPS=0` (such a branch is then left out as before, and a wave the console would have sent past the region goes round that loop up to the loop limit, where its lanes are cut: a tiled... | `crates/victory-shader/src/ir.rs` |
 | `VICTORY_WAVE_UPSTREAM` | value<br>shader cache key |  |  | `crates/victory-shader/src/emit/mod.rs` |
 | `VICTORY_WAVE_WHY` | value<br>shader cache key |  | `VICTORY_WAVE_WHY=1`: why a program keeps 64-lane waves (one line per reason) | `crates/victory-shader/src/emit/lower.rs`<br>`crates/victory-shader/src/emit/mod.rs` |
 | `VICTORY_WAVE_WIDE` | value<br>shader cache key |  | Off unless asked for (`VICTORY_WAVE_WIDE=1`), for a console wave run as two host waves: this form puts group barriers inside branches and loops, and the card was lost in a submission of two programs that had just moved to it. The 32-lane programs' form below, which has no barrier, stays on. | `crates/victory-shader/src/emit/mod.rs` |
