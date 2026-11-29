@@ -6587,20 +6587,57 @@ pub(crate) fn small_buffer_in(address: u64, len: u64, most: u64) -> bool {
 /// the only place that has it. The CPU's side holds the bytes as they were
 /// last taken, and only dwords that changed since go up.
 pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
+    by_address_in(start, len, false)
+}
+
+/// [`by_address`] whose card side is in the card's own memory or not made:
+/// `None` where [`by_address`] would put that side in the PC's memory the
+/// card shares. For the arenas of ray-tracing structures
+/// (`crate::memory`): every step of every ray reads them, and over the bus
+/// that is many times slower than a ray that finds no page (it reads zeros:
+/// a miss) and can hold the card long enough for Windows to reset it.
+pub(crate) fn by_address_on_card(start: u64, len: u64) -> Option<Arc<Shadow>> {
+    by_address_in(start, len, true)
+}
+
+/// Bytes of [`by_address`]' card sides on the card's own memory.
+static BY_ADDRESS_USED: AtomicU64 = AtomicU64::new(0);
+
+/// At most so much of [`by_address`]' card sides on the card's own memory
+/// (4 GiB unless `VICTORY_MEMORY_CARD_MB` says otherwise).
+fn by_address_most() -> u64 {
+    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| {
+        let mb = std::env::var("VICTORY_MEMORY_CARD_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
+        mb.unwrap_or(4096) << 20
+    })
+}
+
+/// Whether the card has room now for a card side of `len` bytes of
+/// [`by_address_on_card`]: before memory is taken for its title side.
+pub(crate) fn by_address_room(len: u64) -> bool {
+    let Some(host) = host() else { return false };
+    cards()
+        && host.card_ready()
+        && host.video_memory().is_none_or(|[budget, used, ..]| used + len < budget / 100 * 97)
+        && BY_ADDRESS_USED.load(Ordering::Relaxed) + len <= by_address_most()
+}
+
+fn by_address_in(start: u64, len: u64, card_only: bool) -> Option<Arc<Shadow>> {
     let host = host()?;
     if !cards() || !host.card_ready() {
         return None;
     }
     // At most so much on the card's own memory (4 GiB unless
     // `VICTORY_MEMORY_CARD_MB` says otherwise), and while it has room; past
-    // that the side shaders see is in the PC's memory.
-    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    static USED: AtomicU64 = AtomicU64::new(0);
-    let most = *MOST.get_or_init(|| {
-        let mb = std::env::var("VICTORY_MEMORY_CARD_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
-        mb.unwrap_or(4096) << 20
-    });
+    // that the side shaders see is in the PC's memory (but `card_only`).
+    const USED: &AtomicU64 = &BY_ADDRESS_USED;
+    let most = by_address_most();
     let room = host.video_memory().is_none_or(|[budget, used, ..]| used + len < budget / 100 * 97);
+    // (Nothing of the CPU's side is made for a card side that will not be.)
+    if card_only && (!room || USED.load(Ordering::Relaxed) + len > most) {
+        return None;
+    }
     // The CPU's side: pageable memory of ours with `plain_sides` (the side
     // shaders see is another buffer either way), else a host buffer.
     let (staging, data, plain) = match plain_sides().then(|| plain_memory(len)).flatten() {
@@ -6613,14 +6650,15 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
             (Some(staging), data, 0)
         }
     };
-    let on_card = card_bytes_for(&USED, len, most, room, by_address_gives_back(), || host.uav_buffer(len));
+    let on_card = card_bytes_for(USED, len, most, room, by_address_gives_back(), || host.uav_buffer(len));
     let buffer = match on_card {
         Some(buffer) => {
             host.hint_residency(&[(&buffer, crate::host::Host::card_copy_residency())]);
             buffer
         }
         None => {
-            let Some((buffer, _)) = host.shared_buffer(len) else {
+            let shared = if card_only { None } else { host.shared_buffer(len) };
+            let Some((buffer, _)) = shared else {
                 if plain != 0 {
                     plain_free(data, plain);
                 }

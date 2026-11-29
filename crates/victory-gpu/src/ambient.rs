@@ -1,6 +1,6 @@
 //! A stand-in for the indirect light a title traces rays for.
 //!
-//! With the ray-tracing structure builder off (`crate::pipeline::builder_runs`)
+//! With the ray-tracing structure builder off (`crate::pipeline::builder_running`)
 //! the title's rays find nothing. When an external shader profile
 //! (`VICTORY_SHADER_PROFILE`) identifies a title's screen-probe resolve, surface
 //! radiance cache, and local air-inscattering compute shaders along with their
@@ -153,9 +153,15 @@ fn set() -> Set {
 }
 
 /// Whether a stand-in is on (for the diffuse light or for reflections):
-/// set, and the title's rays find nothing.
+/// set, and the title's rays find nothing: the structure builder is not
+/// running (`crate::pipeline::builder_running`; with `VICTORY_RAY_TRACING`
+/// on and the builder left out, as when one of its programs has no host
+/// pipeline, the stand-in stays). Looked at without making or judging the
+/// builder's pipelines: before, this asked `builder_runs`, which made all of
+/// them on the spot, or turned the builder off, at a dispatch of a program
+/// the stand-in follows.
 pub(crate) fn on() -> bool {
-    (set() != Set::Off || specular().is_some()) && !crate::pipeline::builder_runs()
+    (set() != Set::Off || specular().is_some()) && !crate::pipeline::builder_running()
 }
 
 /// The share of the estimate and of the sky ([`specular`]).

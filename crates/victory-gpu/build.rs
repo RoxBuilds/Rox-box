@@ -29,6 +29,11 @@ fn main() {
     let source = crates.join("victory-shader/src");
     println!("cargo:rerun-if-changed={}", source.display());
     files(&source, &mut all);
+    // Not the translator's tests (`*_tests.rs`, every one of them compiled
+    // only under `cfg(test)`): a test added or changed translates nothing
+    // differently, and a fingerprint of them sent every player through
+    // `victory shaders` and the warm-up again for it.
+    all.retain(|path| !path.file_name().is_some_and(|n| n.to_string_lossy().ends_with("_tests.rs")));
     all.sort();
     let mut hash = blake3::Hasher::new();
     for path in &all {

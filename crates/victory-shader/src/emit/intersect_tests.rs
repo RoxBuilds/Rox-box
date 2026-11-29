@@ -170,6 +170,15 @@ pub(super) fn build_compute_shader(
     native: &NativeProgram,
 ) -> Result<(HostShader, resource::Resources), ShaderError> {
     let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    build_compute_shader_from(native, p)
+}
+
+/// [`build_compute_shader`] of `p`, `native`'s program as built (by
+/// `crate::spill::build` for a program with a spilled user-data table).
+pub(super) fn build_compute_shader_from(
+    native: &NativeProgram,
+    p: ir::Program,
+) -> Result<(HostShader, resource::Resources), ShaderError> {
     let st = structure::structure(&p).expect("structure");
     let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
     let io = io::raise(&p, native).expect("io::raise");

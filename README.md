@@ -256,7 +256,7 @@ That is advice, not an error.
 | `-Console SeriesX` / `SeriesS` | Which console model the title is told it runs on (default `SeriesX`); titles choose resolution and memory budgets by it |
 | `-Display <W>x<H>` | The display size reported to the title, e.g. `1920x1080` (default 3840x2160). The simplest way to lower the rendering load |
 | `-Output <W>x<H>` | Sets `VICTORY_OUTPUT`. Reserved: the current runtime does not read it yet, so it changes nothing on its own |
-| `-RayTracing` | Enables translation of a title's own ray-tracing compute passes (off by default; see [docs/fork-ray-tracing.md](docs/fork-ray-tracing.md)) |
+| `-RayTracing` | Runs a title's own ray tracing: its structure builder, so its rays find what it built (`VICTORY_RAY_TRACING=on`; off by default until a run shows it right, see [docs/fork-ray-tracing.md](docs/fork-ray-tracing.md)) |
 | `-Log` | Writes everything the run prints to a log file |
 | `-Shots <seconds>` | Saves a half-size picture of the run every that many seconds (at most 120 per run) to `<data_dir>\shots\<the run's start as UTC digits>\shot-<seconds>s.png`, in any build. The pictures are your own data: they stay in that folder, which is refused inside the source tree, and are not part of the run report |
 | `-Fps <N>`, `-SettingsXml`, `-SettingsValues` | Optional helpers that edit a title's own XML settings file before launch; they read `local\play.toml`, described at the top of `play.ps1` |
@@ -296,8 +296,10 @@ Window and input:
   sensors, vendor id `054C`, product ids `0CE6` and `0DF2`, over USB or Bluetooth)
   is read from HID instead, in the slots XInput leaves empty. XInput comes
   first: while any XInput pad answers, HID pads are not used, because a
-  remapper can show one pad through both. Buttons, sticks and triggers only;
-  no rumble. `VICTORY_HID_PAD=0` (via `-More`) reads XInput only.
+  remapper can show one pad through both. Buttons, sticks and triggers are
+  read, and the title's rumble (the two main motors, not the trigger motors)
+  is sent to the pad. `VICTORY_HID_PAD=0` (via `-More`) reads XInput only;
+  `VICTORY_HID_RUMBLE=0` keeps these pads from vibrating.
 - With none connected, the keyboard
   stands in for one while the title's window has the focus:
 

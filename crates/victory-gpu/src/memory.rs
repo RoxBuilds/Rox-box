@@ -84,8 +84,48 @@ const PAGE: u64 = 1 << 16;
 const ARENA: u64 = 64 << 20;
 /// What is compared at a time.
 const PIECE: usize = 4096;
-/// Pages held, at most (3 GiB).
+/// Pages held, at most (3 GiB), whatever the card's budget ([`most_pages`]).
 const MOST: usize = 3 << 14;
+/// Whether an arena may be made in the PC's memory the card shares when the
+/// card's own has no room for it (`VICTORY_RT_MEMORY_SHARED`, on unless `0`).
+///
+/// On (as before): the structures are whole, and every step of every ray
+/// that reaches such an arena reads it over the bus. `0`: no arena there;
+/// the pages it would have held read zeros and the builder's stores to them
+/// are dropped (rays miss in what they hold, and a structure built into them
+/// is not whole). The log says the first arena made there, and the line of
+/// title memory by address how many there are; the A/B of the two is the
+/// card's time of the programs that walk structures.
+fn arenas_shared() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        // `VICTORY_RT_MEMORY_SHARED=0`: no arena of the ray-tracing structures in the PC's memory the card shares
+        // when the card's own is full (their pages then read zeros); on unless `0`.
+        std::env::var_os("VICTORY_RT_MEMORY_SHARED").is_none_or(|v| v != "0")
+    })
+}
+
+/// Frames before an arena is asked for again after the card had no room.
+const ARENA_RETRY: u64 = 60;
+/// Pages held, at least, however small the card's budget: two arenas.
+const FEWEST: usize = 2 * (ARENA / PAGE) as usize;
+
+/// The pages the arenas may hold on a card whose budget of its own memory
+/// is `budget` bytes (`None`: not known), or `mb` MiB when the person says
+/// so (`VICTORY_RT_MEMORY_MB`): a quarter of the budget, in whole arenas,
+/// between [`FEWEST`] and [`MOST`]. A held page is a page of the card's own
+/// memory while it has room ([`Memory::another`]): 3 GiB of them on a card
+/// of 8 GiB would leave the title's own textures and buffers 5 at most.
+fn most_pages(budget: Option<u64>, mb: Option<u64>) -> usize {
+    let per_arena = (ARENA / PAGE) as usize;
+    let bytes = match (mb, budget) {
+        (Some(mb), _) => mb << 20,
+        (None, Some(budget)) => budget / 4,
+        (None, None) => (MOST as u64) * PAGE,
+    };
+    let pages = (bytes / PAGE) as usize / per_arena * per_arena;
+    pages.clamp(FEWEST, MOST)
+}
 /// Pages of title memory with small title buffers in them, at most.
 const WINDOWS: usize = 512;
 /// The biggest packed structure taken for one.
@@ -155,6 +195,12 @@ struct Memory {
     arenas: Vec<(usize, usize)>,
     /// By title page.
     pages: HashMap<u64, Held>,
+    /// Pages held, at most ([`most_pages`]).
+    most: usize,
+    /// No arena is asked for before this frame ([`Memory::another`]).
+    arena_retry: u64,
+    /// Arenas in the PC's memory the card shares ([`arenas_shared`]).
+    shared: usize,
     /// Their numbers in the order they came, and where the sweep is.
     order: Vec<u64>,
     sweep: usize,
@@ -233,7 +279,14 @@ impl Memory {
         unsafe { std::ptr::write_bytes(data, 0, MEMORY_FAULTS as usize * 4) };
         // SAFETY: a live buffer.
         let gpu = unsafe { faults.GetGPUVirtualAddress() };
-        tracing::info!("title memory by address: a shader reads or writes through raw addresses");
+        // `VICTORY_RT_MEMORY_MB=<MiB>`: the most memory the arenas of title memory by address (the ray-tracing
+        // structures) may hold; unset: a quarter of the card's budget, at most 3 GiB.
+        let mb = std::env::var("VICTORY_RT_MEMORY_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
+        let most = most_pages(host.video_memory().map(|[budget, ..]| budget), mb);
+        tracing::info!(
+            arenas_mb_at_most = (most as u64 * PAGE) >> 20,
+            "title memory by address: a shader reads or writes through raw addresses"
+        );
         Some(Memory {
             directory: (entries as *mut u32, directory),
             faults: (faults, data.cast::<u32>(), gpu),
@@ -241,6 +294,9 @@ impl Memory {
             numbers: HashMap::new(),
             arenas: Vec::new(),
             pages: HashMap::new(),
+            most,
+            arena_retry: 0,
+            shared: 0,
             order: Vec::new(),
             sweep: 0,
             windows: 0,
@@ -369,9 +425,15 @@ impl Memory {
             }
             return false;
         }
-        if self.pages.len() >= MOST {
+        if self.pages.len() >= self.most {
             static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| tracing::warn!(MOST, "title memory by address: no more pages are taken; others read zeros"));
+            let most_mb = (self.most as u64 * PAGE) >> 20;
+            ONCE.call_once(|| {
+                tracing::warn!(
+                    most_mb,
+                    "title memory by address: no more pages are taken (VICTORY_RT_MEMORY_MB sets how many); others read zeros"
+                )
+            });
             return false;
         }
         if let Some((copy, at)) = self.free.pop() {
@@ -388,12 +450,60 @@ impl Memory {
         true
     }
 
-    /// Another arena's pages.
+    /// Another arena's pages: on the card's own memory
+    /// (`crate::shadow::by_address_on_card`) while it has room, else in the
+    /// PC's memory the card shares or none ([`arenas_shared`]).
     fn another(&mut self) -> bool {
-        let Some(at) = crate::upload::reserve(ARENA as usize) else {
+        // (After the card had no room, not asked again for a while: the
+        // builder dispatches hundreds of times a frame.)
+        if self.frame < self.arena_retry {
+            return false;
+        }
+        // The card's own memory first (whether it has room is asked before
+        // memory is taken for the arena's title side); else the PC's memory
+        // the card shares, where `arenas_shared` allows it.
+        let on_card = crate::shadow::by_address_room(ARENA);
+        let shared = !on_card && arenas_shared();
+        let made = (on_card || shared)
+            .then(|| crate::upload::reserve(ARENA as usize))
+            .flatten()
+            .and_then(|at| {
+                let made = if on_card {
+                    crate::shadow::by_address_on_card(at as u64, ARENA)
+                } else {
+                    crate::shadow::by_address(at as u64, ARENA)
+                };
+                if made.is_none() {
+                    crate::upload::give_back(at);
+                }
+                made.map(|s| (at, s))
+            });
+        let held_mb = (self.pages.len() as u64 * PAGE) >> 20;
+        let Some(shadow) = made else {
+            self.arena_retry = self.frame.saturating_add(ARENA_RETRY);
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| {
+                tracing::warn!(
+                    held_mb,
+                    "title memory by address: no arena more (the card has no room, or VICTORY_MEMORY_CARD_MB is reached, and \
+                     VICTORY_RT_MEMORY_SHARED=0); pages not held read zeros and stores to them are dropped"
+                )
+            });
             return false;
         };
-        let Some(n) = crate::shadow::by_address(at as u64, ARENA).and_then(|s| self.number(s)) else {
+        if !on_card {
+            self.shared += 1;
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| {
+                tracing::warn!(
+                    held_mb,
+                    "title memory by address: the card has no room for another arena: it is in the PC's memory the card shares, \
+                     where every ray's step reads it over the bus (VICTORY_RT_MEMORY_SHARED=0: none there)"
+                )
+            });
+        }
+        let (at, shadow) = shadow;
+        let Some(n) = self.number(shadow) else {
             return false;
         };
         self.arenas.push((n, at));
@@ -762,13 +872,15 @@ impl Memory {
         let frames = self.frame.wrapping_sub(frame).max(1) as f64;
         let s = std::mem::take(&mut self.stats);
         tracing::info!(
-            "title memory by address: {} pages ({} MB) in {} arenas, {} copies in all; per frame {:.0} dispatches that read, {:.0} that build, \
+            "title memory by address: {} pages ({} MB) in {} arenas ({} in the PC's memory, at most {} MB), {} copies in all; per frame {:.0} dispatches that read, {:.0} that build, \
              {:.1} pages that had no copy, {:.1} pages turned down, {:.1} results brought back; {:.0} pages looked at, {:.1} KB changed, \
              {:.1} packed structures ({} there), {:.2} ms; {} windows; since the last line {} KB of packed structures came and {} of them went, \
              and pages for constants {}, views written {}, others {}, upload memory {}, faults in all {}",
             self.pages.len(),
             (self.pages.len() as u64 * PAGE) >> 20,
             self.arenas.len(),
+            self.shared,
+            (self.most as u64 * PAGE) >> 20,
             self.copies.len(),
             s.uses[0] as f64 / frames,
             s.uses[1] as f64 / frames,
@@ -924,7 +1036,7 @@ pub(crate) fn ready(
     if builds && sizes_wait() && asks_size(written, constants, threads) {
         list.first_use(SIZES);
     }
-    while builds && m.free.len() < SPARE && m.pages.len() + m.free.len() < MOST && m.another() {}
+    while builds && m.free.len() < SPARE && m.pages.len() + m.free.len() < m.most && m.another() {}
     m.stats.uses[usize::from(builds)] += 1;
     // Once per list and page named: the builder dispatches hundreds of times
     // a frame with the same arguments.
@@ -1286,6 +1398,32 @@ mod tests {
         title[41] = 8;
         assert_eq!(merge(&title, &mut ours, false), 1);
         assert_eq!(ours, title);
+    }
+
+    /// The arenas take a quarter of the card's budget in whole arenas,
+    /// between two arenas and 3 GiB; the switch's MiB win.
+    #[test]
+    fn the_arenas_are_sized_from_the_cards_budget() {
+        let gib = |n: u64| n << 30;
+        let mb = |pages: usize| (pages as u64 * PAGE) >> 20;
+        // An 8 GiB card reports about 7 GiB of budget: 1.75 GiB, cut to arenas of 64 MiB.
+        assert_eq!(mb(most_pages(Some(gib(7)), None)), 1792);
+        // (A quarter of 7 GiB and 100 MiB is 1,817 MiB: down to whole arenas.)
+        assert_eq!(mb(most_pages(Some(gib(7) + (100 << 20)), None)), 1792);
+        // Big cards stop at 3 GiB, tiny ones keep two arenas, unknown ones 3 GiB.
+        assert_eq!(mb(most_pages(Some(gib(24)), None)), 3072);
+        assert_eq!(mb(most_pages(Some(gib(0)), None)), 128);
+        assert_eq!(mb(most_pages(None, None)), 3072);
+        // The switch, in whole arenas and within the same bounds.
+        assert_eq!(mb(most_pages(Some(gib(7)), Some(512))), 512);
+        assert_eq!(mb(most_pages(Some(gib(7)), Some(500))), 448);
+        assert_eq!(mb(most_pages(None, Some(1))), 128);
+        assert_eq!(mb(most_pages(None, Some(1 << 20))), 3072);
+        for budget in [0, 1, gib(1), gib(6) + 12345, gib(100)] {
+            let pages = most_pages(Some(budget), None);
+            assert_eq!(pages % (ARENA / PAGE) as usize, 0);
+            assert!((FEWEST..=MOST).contains(&pages));
+        }
     }
 
     #[test]

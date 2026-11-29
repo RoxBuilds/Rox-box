@@ -20,7 +20,7 @@
 #               under 1920x1080: a title can ship its upscaler for one output size per console model, and stops
 #               when it is given a smaller one. -Display / -Output lower them for a title that takes it.
 # -Safe         disables newer experimental optimizations
-# -RayTracing   enables guest ray-tracing BVH builder translation (`VICTORY_BVH_BUILDER=1`)
+# -RayTracing   runs the title's own ray tracing: its structure builder (`VICTORY_RAY_TRACING=on`)
 # -Build        source tree only: `diag` (`target\diag`), `release`, `release-dist` or `debug`;
 #               default: the first of those that is built
 # -Console      `SeriesX` (default) or `SeriesS`
@@ -235,7 +235,7 @@ function Get-RunSettings([switch]$Safe, [switch]$RayTracing, [string]$Display, [
     } else {
         $settings.VICTORY_THIN = '1'; $settings.VICTORY_JOIN_PARTS = '8'; $settings.VICTORY_UPLOAD_AHEAD = '1'
     }
-    if ($RayTracing) { $settings.VICTORY_BVH_BUILDER = '1' }
+    if ($RayTracing) { $settings.VICTORY_RAY_TRACING = 'on' }
     if ($Display) { $settings.VICTORY_DISPLAY_MODE = $Display }
     if ($Output) { $settings.VICTORY_OUTPUT = $Output }
     if ($Fast) {

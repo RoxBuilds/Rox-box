@@ -115,7 +115,8 @@ trait Source: Send {
     fn pad(&mut self, slot: usize) -> Option<PadState>;
     /// Keys held down; none while the title's window lacks focus.
     fn keys(&mut self) -> Vec<KeyState>;
-    /// Motor speeds: low frequency (left), high frequency (right).
+    /// Motor speeds: low frequency (left), high frequency (right). Must not
+    /// wait for a device: the title calls it from its own threads.
     fn rumble(&mut self, slot: usize, low: u16, high: u16);
 }
 
@@ -948,7 +949,8 @@ extern "system" fn device_status(this: *const Device) -> u32 {
         0
     }
 }
-// shortcut: trigger motors are dropped (XInput has none). The host API that
+// shortcut: trigger motors are dropped (XInput has none, and the HID pads'
+// trigger effects are not driven either). The host API that
 // drives them without a redistributable is Windows.Gaming.Input (WinRT
 // `Gamepad.Vibration`), which needs WinRT bindings this crate lacks outside
 // diagnostics builds; the title sends trigger levels in slot 0x50.
@@ -1263,6 +1265,12 @@ mod host {
         }
 
         fn rumble(&mut self, slot: usize, low: u16, high: u16) {
+            // A HID pad in this slot gets the request stored for its reader
+            // thread to send (nothing here waits for a device).
+            if let Some(id) = self.hid_slots.get(slot).copied().flatten() {
+                super::hid_pad::rumble(id, low, high);
+                return;
+            }
             let speeds = XINPUT_VIBRATION {
                 wLeftMotorSpeed: low,
                 wRightMotorSpeed: high,

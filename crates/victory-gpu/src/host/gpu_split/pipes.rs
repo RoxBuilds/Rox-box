@@ -20,13 +20,21 @@
 //! loop limit, 4,096 iterations by default); a loop whose body reads memory
 //! (loads or atomics) and stores none is shaped as a poll of memory. A guess
 //! by shape, not a proof that it waits for anything.
+//!
+//! The title's own ray tracing ([`RayRole`]): each pipeline of the table that
+//! is the structure builder's says so (`structure builder`), and so does one
+//! whose program tests structure nodes (`walks structures`); the line ends
+//! with the time and dispatches of each of the two, over every pipeline that
+//! ran, not only the costliest. That is the A/B of `VICTORY_RAY_TRACING`
+//! measured: what the builder costs a frame, and what the programs that walk
+//! the structures cost with them built.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use super::Mark;
-use crate::pipeline::Shader;
+use crate::pipeline::{RayRole, Shader};
 use crate::pipeline::host::HostPipeline;
 
 /// A pipeline of the title's dispatches: its place in the table.
@@ -95,6 +103,8 @@ struct Info {
     /// Its shaders as the runtime logs them (`[compute <hash>]`).
     name: String,
     wave64: bool,
+    /// Its part in the title's ray tracing.
+    ray_role: RayRole,
     /// Threads a group.
     threads: u64,
     shader: Option<Arc<Shader>>,
@@ -147,6 +157,7 @@ pub(super) fn pipe(key: usize, p: &HostPipeline) -> Pipe {
     let info = Info {
         name: p.name.clone(),
         wave64: translated.is_some_and(|t| t.wave64),
+        ray_role: translated.map_or(RayRole::None, |t| t.ray_role),
         threads: translated.and_then(|t| t.threads).map_or(0, |t| t.iter().map(|&n| u64::from(n)).product()),
         shader: stage.map(|s| s.shader.clone()),
         loops: OnceLock::new(),
@@ -210,6 +221,9 @@ struct Kept {
     frames: f64,
     measured_ns: u64,
     top: Vec<(Pipe, Sum)>,
+    /// The structure builder's and the walking programs' sums, of every
+    /// pipeline of the second ([`role_sums`]).
+    roles: [Sum; 2],
 }
 
 static SECONDS: Mutex<Vec<Kept>> = Mutex::new(Vec::new());
@@ -249,8 +263,10 @@ pub(super) fn second(frames: f64, measured_ns: u64, log: bool) -> [u64; 4] {
     let out = figures(&ranked);
     if log && frames > 0.0 && !(table_aside() && aside::give(frames, measured_ns, ranked.clone(), mixed)) {
         let until = std::time::Instant::now() + LOOK_BUDGET;
-        tracing::info!("{}", table_line("a second", frames, measured_ns, &ranked, &mixed, until));
+        tracing::info!("{}", table_line("a second", frames, measured_ns, &ranked, &mixed, None, until));
     }
+    // (Of every pipeline, before the cut: most of the builder's are small.)
+    let roles = role_sums(&ranked);
     let mut top = ranked;
     let mut rest = mixed;
     for (_, s) in top.iter().skip(KEPT_A_SECOND) {
@@ -260,7 +276,7 @@ pub(super) fn second(frames: f64, measured_ns: u64, log: bool) -> [u64; 4] {
     top.push((MIXED, rest));
     let mut seconds = SECONDS.lock().unwrap_or_else(|e| e.into_inner());
     if seconds.len() < SECONDS_KEPT {
-        seconds.push(Kept { frames, measured_ns, top });
+        seconds.push(Kept { frames, measured_ns, top, roles });
     }
     out
 }
@@ -324,7 +340,7 @@ mod aside {
 
     /// What the thread says of a table.
     pub(super) fn line_of((frames, measured_ns, ranked, mixed): &Table) -> String {
-        table_line("a second", *frames, *measured_ns, ranked, mixed, std::time::Instant::now() + ASIDE_BUDGET)
+        table_line("a second", *frames, *measured_ns, ranked, mixed, None, std::time::Instant::now() + ASIDE_BUDGET)
     }
 
     /// [`SPENT_US`], taken.
@@ -339,15 +355,43 @@ pub(super) fn aside_us() -> u64 {
     aside::taken_us()
 }
 
-/// The log's table: the costliest [`TOP`] of `ranked` per frame, and the
-/// dispatches of programs with loops; loops not known yet are looked at
-/// until `until`.
+/// The time and dispatches of the structure builder's pipelines and of
+/// those that walk structures, of `ranked` ([`RayRole`]).
+fn role_sums(ranked: &[(Pipe, Sum)]) -> [Sum; 2] {
+    let table = TABLE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut sums = [Sum::default(); 2];
+    for (pipe, sum) in ranked {
+        match table.as_ref().and_then(|t| t.infos.get(*pipe as usize)).map(|i| i.ray_role) {
+            Some(RayRole::Builder) => sums[0].add(sum),
+            Some(RayRole::Walks) => sums[1].add(sum),
+            _ => {}
+        }
+    }
+    sums
+}
+
+impl RayRole {
+    /// As the log's table says it of a pipeline.
+    fn word(self) -> &'static str {
+        match self {
+            RayRole::None => "",
+            RayRole::Builder => ", structure builder",
+            RayRole::Walks => ", walks structures",
+        }
+    }
+}
+
+/// The log's table: the costliest [`TOP`] of `ranked` per frame, the
+/// dispatches of programs with loops, and the title's ray tracing (`roles`,
+/// summed over more than `ranked` holds; `None`: over `ranked`); loops not
+/// known yet are looked at until `until`.
 fn table_line(
     over: &str,
     frames: f64,
     measured_ns: u64,
     ranked: &[(Pipe, Sum)],
     mixed: &Sum,
+    roles: Option<[Sum; 2]>,
     until: std::time::Instant,
 ) -> String {
     let per = |v: u64| v as f64 / frames.max(1e-9);
@@ -361,8 +405,10 @@ fn table_line(
         ranked.len()
     );
     let (mut looped, mut polled, mut unknown) = (Sum::default(), Sum::default(), Sum::default());
+    let [builder, walks] = roles.unwrap_or_else(|| role_sums(ranked));
     for (i, (pipe, sum)) in ranked.iter().enumerate() {
         let info = info(*pipe);
+        let role = info.as_ref().map_or(RayRole::None, |i| i.ray_role);
         let loops = info.as_ref().map_or(Loops::Unknown, |i| i.loops(until));
         match loops {
             Loops::Loop => looped.add(sum),
@@ -379,7 +425,7 @@ fn table_line(
         let (name, wave64, threads) =
             info.as_ref().map_or(("?", false, 0), |i| (i.name.as_str(), i.wave64, i.threads));
         text.push_str(&format!(
-            " {}. {name} {:.2} ms {:.1}%, {:.1} dispatches ({:.0} groups, {:.0} threads; {:.1} indirect), {}, {};",
+            " {}. {name} {:.2} ms {:.1}%, {:.1} dispatches ({:.0} groups, {:.0} threads; {:.1} indirect), {}, {}{};",
             i + 1,
             ms(sum.ns),
             share(sum.ns),
@@ -389,8 +435,19 @@ fn table_line(
             per(sum.indirect),
             if wave64 { "64-lane" } else { "not 64-lane" },
             loops.word(),
+            role.word(),
         ));
     }
+    // The title's own ray tracing, over every pipeline that ran.
+    text.push_str(&format!(
+        " ray tracing: the structure builder {:.2} ms {:.1}%, {:.1} dispatches; programs that walk structures {:.2} ms {:.1}%, {:.1} dispatches;",
+        ms(builder.ns),
+        share(builder.ns),
+        per(builder.direct + builder.indirect),
+        ms(walks.ns),
+        share(walks.ns),
+        per(walks.direct + walks.indirect),
+    ));
     text.push_str(&format!(
         " pipelines not told apart (past the budget's cut for them) {:.2} ms {:.1} dispatches; programs with a loop: \
          {:.1} dispatches {:.2} ms, of them with a loop shaped as a poll of memory {:.1} dispatches {:.2} ms;          programs whose loops are not known (yet) {:.1} dispatches {:.2} ms",
@@ -418,9 +475,23 @@ pub(super) fn steady_line() {
     let Some((frames, measured, sums)) = steady(&seconds) else {
         return;
     };
+    let roles = steady_roles(&seconds);
     let (ranked, mixed) = ranked(sums);
     let until = std::time::Instant::now() + LOOK_BUDGET;
-    tracing::info!("{}", table_line("the steady state, the run's last two thirds of seconds", frames, measured, &ranked, &mixed, until));
+    tracing::info!(
+        "{}",
+        table_line("the steady state, the run's last two thirds of seconds", frames, measured, &ranked, &mixed, Some(roles), until)
+    );
+}
+
+/// The ray-tracing sums ([`role_sums`]) over the same seconds as [`steady`].
+fn steady_roles(seconds: &[Kept]) -> [Sum; 2] {
+    let mut roles = [Sum::default(); 2];
+    for kept in &seconds[seconds.len() / 3..] {
+        roles[0].add(&kept.roles[0]);
+        roles[1].add(&kept.roles[1]);
+    }
+    roles
 }
 
 /// The steady state of `seconds`: its frames, card time measured, and the
@@ -581,24 +652,65 @@ mod tests {
         // on either thread, whatever the budget.
         let ranked: Vec<(Pipe, Sum)> = (60_000..60_030).rev().map(|p| (p, sum(u64::from(p - 59_990) * 1000))).collect();
         let mixed = sum(5000);
-        let inline = table_line("a second", 12.0, 2_000_000, &ranked, &mixed, std::time::Instant::now() + LOOK_BUDGET);
+        let inline = table_line("a second", 12.0, 2_000_000, &ranked, &mixed, None, std::time::Instant::now() + LOOK_BUDGET);
         let table = (12.0, 2_000_000, ranked.clone(), mixed);
         let aside = std::thread::spawn(move || aside::line_of(&table)).join().unwrap();
         assert_eq!(aside, inline);
         assert!(inline.contains("the costliest 20 of 30"));
         // A budget run out leaves loops not known, as before.
-        let late = table_line("a second", 12.0, 2_000_000, &ranked, &mixed, std::time::Instant::now());
+        let late = table_line("a second", 12.0, 2_000_000, &ranked, &mixed, None, std::time::Instant::now());
         assert_eq!(late, inline);
     }
 
     /// The steady state is the last two thirds of the seconds kept.
     #[test]
     fn the_steady_state_is_the_last_two_thirds() {
-        let kept = |frames: f64, ns: u64| Kept { frames, measured_ns: ns, top: vec![(1, sum(ns))] };
+        let roles = |ns: u64| [sum(ns), sum(2 * ns)];
+        let kept = |frames: f64, ns: u64| Kept { frames, measured_ns: ns, top: vec![(1, sum(ns))], roles: roles(ns) };
         let seconds = [kept(1.0, 900), kept(2.0, 10), kept(3.0, 20)];
         let (frames, measured, sums) = steady(&seconds).unwrap();
         assert_eq!((frames, measured), (5.0, 30));
         assert_eq!(sums[&1].ns, 30);
         assert!(steady(&[]).is_none());
+        let [builder, walks] = steady_roles(&seconds);
+        assert_eq!((builder.ns, walks.ns, builder.direct), (30, 60, 2));
+    }
+
+    /// The structure builder's pipelines and those that walk structures are
+    /// named in the table and summed over every pipeline that ran, the
+    /// costliest or not.
+    #[test]
+    fn the_title_s_ray_tracing_is_told_apart() {
+        let place = |role: RayRole| {
+            let mut table = TABLE.lock().unwrap_or_else(|e| e.into_inner());
+            let table = table.get_or_insert_with(Table::default);
+            table.infos.push(Arc::new(Info {
+                name: format!("[compute {role:?}]"),
+                wave64: false,
+                ray_role: role,
+                threads: 64,
+                shader: None,
+                loops: OnceLock::from(Loops::None),
+            }));
+            (table.infos.len() - 1) as Pipe
+        };
+        let (builder, walks, other) = (place(RayRole::Builder), place(RayRole::Walks), place(RayRole::None));
+        // Thirty pipelines of nothing dearer than the builder's: it is past the costliest 20.
+        let mut ranked: Vec<(Pipe, Sum)> = (61_000..61_030).map(|p| (p, sum(10_000))).collect();
+        ranked.extend([(walks, sum(4_000_000)), (other, sum(1_000_000)), (builder, sum(500))]);
+        ranked.sort_by_key(|p| std::cmp::Reverse(p.1.ns));
+        let [b, w] = role_sums(&ranked);
+        assert_eq!((b.ns, w.ns), (500, 4_000_000));
+        let line = table_line("a second", 1.0, 10_000_000, &ranked, &Sum::default(), None, std::time::Instant::now());
+        assert!(line.contains("[compute Walks] 4.00 ms 40.0%, 1.0 dispatches (4 groups, 256 threads; 0.0 indirect), not 64-lane, no loop, walks structures;"), "{line}");
+        assert!(line.contains("[compute None] 1.00 ms 10.0%, 1.0 dispatches (4 groups, 256 threads; 0.0 indirect), not 64-lane, no loop;"), "{line}");
+        assert!(!line.contains("[compute Builder]"), "past the costliest 20: {line}");
+        assert!(
+            line.contains("ray tracing: the structure builder 0.00 ms 0.0%, 1.0 dispatches; programs that walk structures 4.00 ms 40.0%, 1.0 dispatches;"),
+            "{line}"
+        );
+        // Sums given (the steady state's, of more than the kept pipelines) are the ones said.
+        let line = table_line("x", 1.0, 10_000_000, &ranked, &Sum::default(), Some([sum(2_000_000), sum(0)]), std::time::Instant::now());
+        assert!(line.contains("the structure builder 2.00 ms 20.0%, 1.0 dispatches; programs that walk structures 0.00 ms"), "{line}");
     }
 }

@@ -142,6 +142,36 @@ pub(crate) struct Translated {
     /// says (`NativeProgram::wave64`): its dispatches are timed apart
     /// (`crate::host::gpu_split`).
     pub(crate) wave64: bool,
+    /// Its part in the title's ray tracing ([`RayRole`]), for the card's
+    /// time by pipeline (`crate::host::gpu_split`).
+    pub(crate) ray_role: RayRole,
+}
+
+/// A program's part in the title's own ray tracing.
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RayRole {
+    None,
+    /// A compute program of the structure builder (its root parameters in
+    /// a spilled user-data table, as [`Builder`] tells them).
+    Builder,
+    /// A program that tests structure nodes: it walks the structures.
+    Walks,
+}
+
+#[cfg(windows)]
+impl RayRole {
+    /// Of a container's console programs.
+    fn of(programs: &[victory_shader::NativeProgram]) -> RayRole {
+        use victory_shader::gfx10::decode;
+        if programs.iter().any(victory_shader::spill::is_spilled) {
+            return RayRole::Builder;
+        }
+        let walks = programs.iter().any(|p| {
+            decode(&p.code).is_ok_and(|code| code.iter().any(|i| i.name().is_some_and(|n| n.starts_with("image_bvh"))))
+        });
+        if walks { RayRole::Walks } else { RayRole::None }
+    }
 }
 
 #[cfg(windows)]
@@ -217,6 +247,7 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
     });
     let stores_by_address = programs.is_empty() || programs.iter().any(stores_by_address);
     let wave64 = programs.iter().any(|p| p.stage == HwStage::Cs && p.wave64);
+    let ray_role = RayRole::of(&programs);
     let used = programs
         .into_iter()
         .find(|p| {
@@ -235,6 +266,7 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         stores_by_address,
         picks: Default::default(),
         wave64,
+        ray_role,
     })
 }
 
@@ -253,10 +285,10 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
 /// frame and the next ([`builder_rests`]); it turned the builder off for the
 /// rest of the run at first.
 ///
-/// shortcut: and only with `VICTORY_BVH_BUILDER=1`, until a run has shown
-/// the whole builder and the host side of title memory by address
-/// (`memory.rs`) working on a card; nothing reads the structures before
-/// the programs that walk them translate.
+/// shortcut: and only with `VICTORY_RAY_TRACING=on` ([`ray_tracing`]), until
+/// a run has shown the whole builder and the host side of title memory by
+/// address (`memory.rs`) working on a card; nothing reads the structures
+/// before the programs that walk them translate.
 #[cfg(windows)]
 struct Builder {
     pipelines: Vec<Arc<make::Pending>>,
@@ -363,12 +395,78 @@ pub(crate) fn builder_rests(why: &'static str) {
     }
 }
 
+/// What a value of `VICTORY_RAY_TRACING` asks for: `Some(true)` for `on`
+/// or `1`, `Some(false)` for `off` or `0` (any case, spaces around), `None`
+/// for anything else or unset.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn ray_tracing_value(value: Option<&str>) -> Option<bool> {
+    match value.map(str::trim) {
+        Some(v) if v == "1" || v.eq_ignore_ascii_case("on") => Some(true),
+        Some(v) if v == "0" || v.eq_ignore_ascii_case("off") => Some(false),
+        _ => None,
+    }
+}
+
+/// Whether the title's own ray tracing runs: `ray_tracing`
+/// (`VICTORY_RAY_TRACING`) when it says on or off, else `builder`
+/// (`VICTORY_BVH_BUILDER`, the older name) when it is `1`. Off otherwise.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn ray_tracing_from(ray_tracing: Option<&str>, builder: Option<&str>) -> bool {
+    ray_tracing_value(ray_tracing).unwrap_or(builder.is_some_and(|v| v.trim() == "1"))
+}
+
+/// Whether the title's own ray tracing runs: the one switch for it,
+/// `VICTORY_RAY_TRACING=on|off` (off by default until a run shows it right on
+/// a card, see docs/fork-ray-tracing.md).
+///
+/// On: the title's ray-tracing structure builder runs ([`Builder`]: all of
+/// its stages or none), so the programs that walk the structures find what
+/// the title built; the stand-in for the indirect light and reflections
+/// (`crate::ambient`) stands aside while the builder runs, and every node
+/// test reads its nodes (`VICTORY_BVH_EMPTY` applies only while the builder
+/// is left out). Rox-box leaves out none of the title's ray-tracing
+/// programs itself; programs a person names in `VICTORY_LEAVE_OUT` stay out.
+/// Off: the builder's dispatches are left out and every ray misses cleanly
+/// ([`structures_empty`]).
+///
+/// `VICTORY_BVH_BUILDER=1`, the older name, still turns it on when
+/// `VICTORY_RAY_TRACING` is not set to on or off.
+#[cfg(windows)]
+pub(crate) fn ray_tracing() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        // `VICTORY_RAY_TRACING=on|off` (also `1`/`0`): whether the title's own ray tracing runs (its structure
+        // builder on, rays walk what it built); off by default. `VICTORY_BVH_BUILDER=1` is its older name.
+        let ray_tracing = std::env::var("VICTORY_RAY_TRACING").ok();
+        // `VICTORY_BVH_BUILDER=1`: the older name of `VICTORY_RAY_TRACING=on`, read when that is not set.
+        let builder = std::env::var("VICTORY_BVH_BUILDER").ok();
+        let on = ray_tracing_from(ray_tracing.as_deref(), builder.as_deref());
+        if on {
+            tracing::info!(
+                "ray tracing on (VICTORY_RAY_TRACING): the title's structure builder runs once all of its programs have host pipelines"
+            );
+        }
+        on
+    })
+}
+
+/// Whether the builder is running now ([`builder_runs`] has let it run and
+/// it is not resting), without making or looking at any pipeline: for the
+/// stand-in for the indirect light, which stands aside while it does.
+#[cfg(windows)]
+pub(crate) fn builder_running() -> bool {
+    if !ray_tracing() {
+        return false;
+    }
+    let b = BUILDER.lock().unwrap_or_else(|e| e.into_inner());
+    b.whole && b.off == 0 && crate::frame::current() >= b.rests
+}
+
 /// At a dispatch of a builder pipeline: whether the builder runs (see
 /// [`Builder`]).
 #[cfg(windows)]
 pub(crate) fn builder_runs() -> bool {
-    static ALLOWED: OnceLock<bool> = OnceLock::new();
-    if !*ALLOWED.get_or_init(|| std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1")) {
+    if !ray_tracing() {
         return false;
     }
     let mut b = BUILDER.lock().unwrap_or_else(|e| e.into_inner());
@@ -870,6 +968,27 @@ mod tests {
             super::parse_skip_hashes(" 0123456789ABCDEF, 0123456789abcde, xyz, 0011223344556677,"),
             ["0123456789abcdef", "0011223344556677"]
         );
+    }
+
+    /// `VICTORY_RAY_TRACING` decides when it says on or off; the older
+    /// `VICTORY_BVH_BUILDER=1` turns it on only when it does not.
+    #[test]
+    fn the_ray_tracing_switch_and_its_older_name() {
+        use super::ray_tracing_from as rt;
+        assert!(!rt(None, None));
+        for on in ["on", "ON", " On ", "1"] {
+            assert!(rt(Some(on), None), "{on}");
+            assert!(rt(Some(on), Some("0")), "{on}");
+        }
+        for off in ["off", "OFF", "0", " off"] {
+            assert!(!rt(Some(off), None), "{off}");
+            assert!(!rt(Some(off), Some("1")), "the new switch wins over the older one: {off}");
+        }
+        assert!(rt(None, Some("1")));
+        assert!(rt(Some(""), Some("1")), "a value that says neither leaves it to the older name");
+        assert!(rt(Some("yes"), Some(" 1 ")));
+        assert!(!rt(Some("yes"), None));
+        assert!(!rt(None, Some("2")));
     }
 
     use super::*;

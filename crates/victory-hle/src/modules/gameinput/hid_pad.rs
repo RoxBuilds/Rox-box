@@ -5,7 +5,8 @@
 //! and product id ([`VENDOR`], [`PRODUCTS`]).
 //!
 //! Ported from trustno1-coder/VIctory-NVIDIA 025abd3 (by Blitzball996),
-//! reworked: neutral names, our own stick mapping, no rumble.
+//! reworked: neutral names, our own stick mapping; the rumble output below
+//! is written here.
 //!
 //! How it works: a scan thread lists the HID devices every [`SCAN`] and
 //! opens the supported ones; each open pad has a reader thread that keeps the
@@ -14,8 +15,20 @@
 //! priority: HID pads are asked for only while no XInput slot answers, since
 //! a remapper can show the same physical pad through both.
 //!
-//! There are no output reports here: no rumble, no lights, and so no output
-//! checksum to compute.
+//! Output: only rumble (`VICTORY_HID_RUMBLE`), no lights and no trigger
+//! effects. The title's motor request (`rumble`) is only stored for the pad;
+//! the pad's reader thread sends it (at most every [`MIN_GAP`], when it
+//! changed, and again every [`REFRESH`] while a motor runs, since the pad
+//! stops by itself when it hears nothing). Nothing on the title's thread
+//! touches a device.
+//!
+//! The report layouts (the common 47-byte block with its valid-flag bytes
+//! and the two motor bytes; report 0x02 over USB; 0x31 with a sequence
+//! byte, a tag byte and a trailing CRC-32 over Bluetooth) are public
+//! knowledge, written down by the Linux kernel's `hid-playstation` driver
+//! (GPL-2.0, Roderick Colenbrander) and by SDL's HIDAPI driver for these
+//! pads (zlib). The code here is our own, written from those layouts;
+//! nothing is copied. See THIRD_PARTY_NOTICES.md.
 
 use super::{
     A, B, DOWN, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PadState, RIGHT, RIGHT_SHOULDER,
@@ -159,14 +172,193 @@ pub(super) fn slots(
     xinput
 }
 
+/// Whether the rumble output is sent at all.
 #[cfg(windows)]
-pub(super) use host::pads;
+fn rumble_enabled() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        // Rumble for the HID pads: the title's motor levels are sent to the
+        // pad as output reports from the pad's reader thread, over USB and
+        // Bluetooth (`VICTORY_HID_RUMBLE`, on unless `0`, read once; `0`:
+        // the pads do not vibrate). Reading the pad is not affected.
+        std::env::var_os("VICTORY_HID_RUMBLE").is_none_or(|v| v != "0")
+    });
+    *ON
+}
+
+/// The two motors as the pad takes them: 0 off to 255. The title's levels
+/// arrive as 16-bit speeds (XInput's scale) and keep their high byte.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(super) struct Motors {
+    /// The large, low-frequency motor (left).
+    low: u8,
+    /// The small, high-frequency motor (right).
+    high: u8,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl Motors {
+    pub(super) fn from_speeds(low: u16, high: u16) -> Motors {
+        Motors {
+            low: (low >> 8) as u8,
+            high: (high >> 8) as u8,
+        }
+    }
+
+    fn running(self) -> bool {
+        self != Motors::default()
+    }
+}
+
+/// The least time between two output reports to one pad.
+#[cfg_attr(not(windows), allow(dead_code))]
+const MIN_GAP: std::time::Duration = std::time::Duration::from_millis(10);
+/// A running motor is asked again this often: the pad stops it after a
+/// few seconds without news.
+#[cfg_attr(not(windows), allow(dead_code))]
+const REFRESH: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// What to do about the motors now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
+enum Plan {
+    /// Send a report now.
+    Send,
+    /// Nothing yet; look again after this long (or when the request changes).
+    After(std::time::Duration),
+    /// Nothing to send until the request changes.
+    Idle,
+}
+
+/// The rate limit: `wanted` is the latest request, `last` the motors the
+/// last report set and how long ago it was sent (`None` before any: the pad
+/// starts quiet). A change goes out at once unless a report left less than
+/// [`MIN_GAP`] ago; an unchanged running motor is refreshed after
+/// [`REFRESH`]; stopped motors need nothing more.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn plan(wanted: Motors, last: Option<(Motors, std::time::Duration)>) -> Plan {
+    let Some((sent, ago)) = last else {
+        return if wanted.running() {
+            Plan::Send
+        } else {
+            Plan::Idle
+        };
+    };
+    if wanted != sent {
+        return match MIN_GAP.checked_sub(ago) {
+            Some(left) if !left.is_zero() => Plan::After(left),
+            _ => Plan::Send,
+        };
+    }
+    if !wanted.running() {
+        return Plan::Idle;
+    }
+    match REFRESH.checked_sub(ago) {
+        Some(left) if !left.is_zero() => Plan::After(left),
+        _ => Plan::Send,
+    }
+}
+
+/// Whether the pad's firmware has the improved rumble emulation (its own
+/// valid-flag bit and full-range motor bytes; older firmware takes the
+/// compatibility bit and halved bytes). `firmware` is the firmware
+/// information feature report (id 0x20) with its id byte, when it could be
+/// read: the version is the little-endian word at 44, and 0 (as over
+/// Bluetooth on some pads) counts as updated. The pro model always has it.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn enhanced_rumble(product: u16, firmware: Option<&[u8]>) -> bool {
+    if product == 0x0DF2 {
+        return true;
+    }
+    let Some(version) = firmware.and_then(|report| report.get(44..46)) else {
+        return false;
+    };
+    let version = u16::from_le_bytes([version[0], version[1]]);
+    version == 0 || version >= 0x0224
+}
+
+/// The CRC-32 (reflected, polynomial 0xEDB88320, initial value and final xor
+/// all ones) of `seed` followed by `data`. Bluetooth output reports carry
+/// it with the seed byte 0xA2 in front of the report.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn crc32(seed: u8, data: &[u8]) -> u32 {
+    let mut crc = u32::MAX;
+    for &byte in std::iter::once(&seed).chain(data) {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            crc = (crc >> 1) ^ (0xEDB8_8320 & 0u32.wrapping_sub(crc & 1));
+        }
+    }
+    !crc
+}
+
+/// Valid-flag bits of the common output block: byte 0 `COMPAT` (the
+/// compatibility rumble emulation) and `HAPTICS` (rumble, not the audio
+/// haptics, drives the motors); byte 38 `IMPROVED` (the improved emulation).
+const FLAG0_COMPAT: u8 = 0x01;
+const FLAG0_HAPTICS: u8 = 0x02;
+const FLAG2_IMPROVED: u8 = 0x04;
+/// Where the common block's valid-flag byte 2 sits.
+const FLAG2: usize = 38;
+/// The common block, in both reports: valid flags 0 and 1, the two motors,
+/// 35 bytes of audio, mute light, trigger effects and the like, valid
+/// flag 2, and 8 bytes of lights.
+const COMMON: usize = 47;
+
+/// The common block asking for the given motors and nothing else (no valid
+/// bit for lights, audio or trigger effects, so those stay as they are).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn common(motors: Motors, enhanced: bool) -> [u8; COMMON] {
+    let mut block = [0; COMMON];
+    block[0] = FLAG0_HAPTICS;
+    if enhanced {
+        block[FLAG2] = FLAG2_IMPROVED;
+        block[2] = motors.high;
+        block[3] = motors.low;
+    } else {
+        block[0] |= FLAG0_COMPAT;
+        // The older emulation runs stronger; halved it feels like the
+        // console's.
+        block[2] = motors.high >> 1;
+        block[3] = motors.low >> 1;
+    }
+    block
+}
+
+/// The USB output report: id 0x02 and the common block, 48 bytes.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn usb_report(motors: Motors, enhanced: bool) -> [u8; 1 + COMMON] {
+    let mut report = [0; 1 + COMMON];
+    report[0] = 0x02;
+    report[1..].copy_from_slice(&common(motors, enhanced));
+    report
+}
+
+/// The Bluetooth output report: id 0x31, the sequence number (it counts up
+/// to 15 and wraps; `sequence`'s low nibble) in the high nibble of byte 1,
+/// the tag 0x10 in byte 2, the common block from byte 3, zeros, and in the
+/// last four bytes the little-endian CRC-32 of the first 74 with the seed
+/// byte 0xA2; 78 bytes.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn bluetooth_report(motors: Motors, enhanced: bool, sequence: u8) -> [u8; 78] {
+    let mut report = [0; 78];
+    report[0] = 0x31;
+    report[1] = sequence << 4;
+    report[2] = 0x10;
+    report[3..3 + COMMON].copy_from_slice(&common(motors, enhanced));
+    let crc = crc32(0xA2, &report[..74]);
+    report[74..].copy_from_slice(&crc.to_le_bytes());
+    report
+}
+
+#[cfg(windows)]
+pub(super) use host::{pads, rumble};
 
 #[cfg(windows)]
 mod host {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{LazyLock, Mutex, PoisonError};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
         DIGCF_DEVICEINTERFACE, DIGCF_PRESENT, SP_DEVICE_INTERFACE_DATA,
@@ -179,18 +371,23 @@ mod host {
     };
     use windows_sys::Win32::Foundation::{
         CloseHandle, ERROR_IO_PENDING, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE,
-        INVALID_HANDLE_VALUE, WAIT_TIMEOUT,
+        INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
     };
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, FILE_FLAG_OVERLAPPED, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
-        ReadFile,
+        ReadFile, WriteFile,
     };
     use windows_sys::Win32::System::IO::{
-        CancelIoEx, GetOverlappedResult, GetOverlappedResultEx, OVERLAPPED,
+        CancelIoEx, GetOverlappedResult, OVERLAPPED,
     };
-    use windows_sys::Win32::System::Threading::CreateEventW;
+    use windows_sys::Win32::System::Threading::{
+        CreateEventW, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
+    };
 
-    use super::{PRODUCTS, PadState, VENDOR, address, parse};
+    use super::{
+        Motors, PRODUCTS, PadState, Plan, VENDOR, address, bluetooth_report, enhanced_rumble,
+        parse, plan, rumble_enabled, usb_report,
+    };
 
     /// How often to look for newly connected pads.
     const SCAN: Duration = Duration::from_secs(2);
@@ -201,6 +398,10 @@ mod host {
     /// range, and a read then waits for ever.
     const QUIET_MS: u32 = 500;
 
+    /// A write to a pad that does not complete in this long is cancelled:
+    /// the reader thread, the only one that writes, goes on reading.
+    const WRITE_MS: u32 = 100;
+
     struct Pad {
         /// This connection's: a pad that reconnects gets a new one.
         id: u64,
@@ -210,6 +411,12 @@ mod host {
         address: Option<[u8; 6]>,
         /// `None` until the first report, and while the pad is silent.
         state: Option<PadState>,
+        /// The latest motor request; the reader thread sends it.
+        motors: Motors,
+        /// Auto-reset event (a `HANDLE` as an integer) that tells the reader
+        /// thread the request changed. Closed by the reader after the pad
+        /// leaves the list, so it is valid whenever the list is locked.
+        wake: usize,
     }
 
     /// The open pads, in the order they were found.
@@ -252,10 +459,31 @@ mod host {
             .collect()
     }
 
+    /// The title's motor request for the pad with connection id `id`
+    /// (XInput's 16-bit speeds). It is stored and the reader thread told;
+    /// no device is touched here, so this is safe on the title's thread. A
+    /// pad that is gone, or `VICTORY_HID_RUMBLE=0`, ignores it.
+    pub(in super::super) fn rumble(id: u64, low: u16, high: u16) {
+        if !rumble_enabled() {
+            return;
+        }
+        let motors = Motors::from_speeds(low, high);
+        if let Some(pad) = lock().iter_mut().find(|pad| pad.id == id)
+            && pad.motors != motors
+        {
+            pad.motors = motors;
+            // SAFETY: the event is open while the pad is in the list.
+            unsafe { SetEvent(pad.wake as HANDLE) };
+        }
+    }
+
     /// Windows sizes each report buffer for its top-level HID collection.
     struct Reports {
         input: Vec<u8>,
         feature: Vec<u8>,
+        /// The output report length; 0: the pad takes none.
+        output: usize,
+        product: u16,
     }
 
     impl Reports {
@@ -279,6 +507,8 @@ mod host {
             Some(Self {
                 input: vec![0; usize::from(caps.InputReportByteLength)],
                 feature: vec![0; usize::from(caps.FeatureReportByteLength)],
+                output: usize::from(caps.OutputReportByteLength),
+                product: 0,
             })
         }
     }
@@ -340,6 +570,13 @@ mod host {
             } else {
                 None
             };
+            // SAFETY: an unnamed auto-reset event; no security attributes.
+            let wake = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
+            if wake.is_null() {
+                // SAFETY: just opened, nothing else has it.
+                unsafe { CloseHandle(handle) };
+                continue;
+            }
             static NEXT_ID: AtomicU64 = AtomicU64::new(0);
             let id = {
                 let mut pads = lock();
@@ -351,6 +588,8 @@ mod host {
                         path: path.clone(),
                         address,
                         state: None,
+                        motors: Motors::default(),
+                        wake: wake as usize,
                     });
                     id
                 })
@@ -360,35 +599,96 @@ mod host {
                 if let Some(address) = address {
                     twins().push((path, address));
                 }
-                // SAFETY: just opened, nothing else has it.
-                unsafe { CloseHandle(handle) };
+                // SAFETY: just opened, nothing else has them.
+                unsafe {
+                    CloseHandle(wake);
+                    CloseHandle(handle);
+                }
                 continue;
             };
-            tracing::info!(bluetooth, "HID pad connected");
-            let raw = handle as usize;
+            // The firmware decides how rumble is asked for (the report is
+            // read after the pad's identity; a failure means the older way).
+            let firmware = feature(handle, 0x20, &mut reports.feature).then(|| reports.feature.clone());
+            let enhanced = enhanced_rumble(reports.product, firmware.as_deref());
+            tracing::info!(bluetooth, enhanced, "HID pad connected");
+            let raw = (handle as usize, wake as usize);
             if let Err(error) = std::thread::Builder::new()
                 .name("HID pad reader".into())
-                .spawn(move || read(raw as HANDLE, id, bluetooth, reports))
+                .spawn(move || {
+                    read(raw.0 as HANDLE, raw.1 as HANDLE, id, (bluetooth, enhanced), reports);
+                })
             {
                 lock().retain(|pad| pad.id != id);
-                // SAFETY: just opened, and no reader has it.
-                unsafe { CloseHandle(handle) };
+                // SAFETY: just opened, and no reader has them.
+                unsafe {
+                    CloseHandle(wake);
+                    CloseHandle(handle);
+                }
                 tracing::warn!(%error, "could not start a HID pad reader");
             }
         }
     }
 
-    /// Reads reports until the pad goes away, then forgets it.
-    fn read(handle: HANDLE, id: u64, bluetooth: bool, mut reports: Reports) {
+    /// Writes one output report, `false` when the pad did not take it. The
+    /// handle is overlapped; a write that is still pending after
+    /// [`WRITE_MS`] is cancelled, so a stuck pad costs this thread that
+    /// long and nothing else. The buffer is padded with zeros to the
+    /// length Windows wants for output reports.
+    fn write(handle: HANDLE, event: HANDLE, report: &[u8], length: usize) -> bool {
+        let mut buffer = report.to_vec();
+        buffer.resize(length.max(report.len()), 0);
+        // SAFETY: plain data; only the event is set.
+        let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
+        overlapped.hEvent = event;
+        // SAFETY: the buffer and `overlapped` outlive the write: a pending
+        // one is waited for (after a cancel) before returning.
+        let started = unsafe {
+            WriteFile(
+                handle,
+                buffer.as_ptr(),
+                buffer.len() as u32,
+                std::ptr::null_mut(),
+                &mut overlapped,
+            )
+        };
+        // SAFETY: plain query.
+        if started == 0 && unsafe { GetLastError() } != ERROR_IO_PENDING {
+            return false;
+        }
+        let mut done = 0;
+        // SAFETY: the write started above (or finished: then this returns
+        // its result at once).
+        unsafe {
+            if started == 0 && WaitForSingleObject(event, WRITE_MS) != WAIT_OBJECT_0 {
+                CancelIoEx(handle, &overlapped);
+            }
+            GetOverlappedResult(handle, &overlapped, &mut done, 1) != 0
+        }
+    }
+
+    /// Reads reports until the pad goes away, then forgets it. Also sends
+    /// the motor request (see [`rumble`]) between reads: `link` is whether
+    /// the pad is on Bluetooth and whether it has the improved rumble.
+    fn read(handle: HANDLE, wake: HANDLE, id: u64, link: (bool, bool), mut reports: Reports) {
+        let (bluetooth, enhanced) = link;
         let set = |state: Option<PadState>| {
             if let Some(pad) = lock().iter_mut().find(|pad| pad.id == id) {
                 pad.state = state;
             }
         };
-        // SAFETY: an unnamed manual-reset event; no security attributes.
-        let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        // SAFETY: unnamed manual-reset events; no security attributes.
+        let (event, write_event) = unsafe {
+            (
+                CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()),
+                CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()),
+            )
+        };
+        // The last report's motors and when it went out; the Bluetooth
+        // sequence number.
+        let mut sent: Option<(Motors, Instant)> = None;
+        let mut sequence = 0u8;
         let why = 'pad: loop {
-            if event.is_null() {
+            if event.is_null() || write_event.is_null() {
                 break 'pad "no event";
             }
             // SAFETY: plain data; only the event is set.
@@ -410,30 +710,80 @@ mod host {
             if started == 0 && unsafe { GetLastError() } != ERROR_IO_PENDING {
                 break 'pad "read failed";
             }
+            // SAFETY: cancel the read and wait for it to end, so nothing
+            // writes into the input buffer once we return.
+            let cancel = |overlapped: &OVERLAPPED, got: &mut u32| unsafe {
+                CancelIoEx(handle, overlapped);
+                GetOverlappedResult(handle, overlapped, got, 1);
+            };
+            let mut quiet_at = Instant::now() + Duration::from_millis(u64::from(QUIET_MS));
             loop {
-                // SAFETY: the read started above.
-                let done =
-                    unsafe { GetOverlappedResultEx(handle, &overlapped, &mut got, QUIET_MS, 0) };
-                if done != 0 {
+                let wanted = if reports.output == 0 {
+                    Motors::default()
+                } else {
+                    lock()
+                        .iter()
+                        .find(|pad| pad.id == id)
+                        .map_or_else(Motors::default, |pad| pad.motors)
+                };
+                let now = Instant::now();
+                let until_quiet = quiet_at.saturating_duration_since(now);
+                let wait = match plan(
+                    wanted,
+                    sent.map(|(motors, at)| (motors, now.saturating_duration_since(at))),
+                ) {
+                    Plan::Send => {
+                        let report = if bluetooth {
+                            let report = bluetooth_report(wanted, enhanced, sequence);
+                            sequence = (sequence + 1) % 16;
+                            report.to_vec()
+                        } else {
+                            usb_report(wanted, enhanced).to_vec()
+                        };
+                        if !write(handle, write_event, &report, reports.output) {
+                            tracing::debug!(bluetooth, "HID pad rumble not written");
+                        }
+                        // Counted as sent either way: a pad that refuses is
+                        // asked again at the refresh rate, not in a loop.
+                        sent = Some((wanted, Instant::now()));
+                        continue;
+                    }
+                    Plan::After(left) => left.min(until_quiet),
+                    Plan::Idle => until_quiet,
+                };
+                // Whole milliseconds, rounded up: waking early would plan
+                // the same wait again.
+                let ms = wait.as_micros().div_ceil(1000) as u32;
+                let events = [event, wake];
+                // SAFETY: two open events.
+                let woke = unsafe { WaitForMultipleObjects(2, events.as_ptr(), 0, ms) };
+                if woke == WAIT_OBJECT_0 {
+                    // SAFETY: the read started above and has completed.
+                    if unsafe { GetOverlappedResult(handle, &overlapped, &mut got, 0) } == 0 {
+                        break 'pad "read failed";
+                    }
                     if got == 0 {
                         break 'pad "read nothing";
                     }
                     break;
                 }
-                // SAFETY: plain query.
-                if unsafe { GetLastError() } != WAIT_TIMEOUT {
+                if woke == WAIT_OBJECT_0 + 1 {
+                    // The request changed: plan again.
+                    continue;
+                }
+                if woke != WAIT_TIMEOUT {
+                    cancel(&overlapped, &mut got);
                     break 'pad "read failed";
                 }
+                if Instant::now() < quiet_at {
+                    continue;
+                }
+                quiet_at = Instant::now() + Duration::from_millis(u64::from(QUIET_MS));
                 // Silent: whatever was held is not held any more, and the
                 // pad may be gone without the read failing.
                 set(None);
                 if !full_reports(handle, &mut reports.feature) {
-                    // SAFETY: cancel the read and wait for it to end, so
-                    // nothing writes into the input buffer once we return.
-                    unsafe {
-                        CancelIoEx(handle, &overlapped);
-                        GetOverlappedResult(handle, &overlapped, &mut got, 1);
-                    }
+                    cancel(&overlapped, &mut got);
                     break 'pad "not answering";
                 }
             }
@@ -443,10 +793,13 @@ mod host {
         };
         tracing::info!(why, bluetooth, "HID pad disconnected");
         lock().retain(|pad| pad.id != id);
-        // SAFETY: ours, and nothing uses them any more.
+        // SAFETY: ours, and nothing uses them any more (the wake event was
+        // last used under the list's lock, before the pad left it).
         unsafe {
-            if !event.is_null() {
-                CloseHandle(event);
+            for open in [event, write_event, wake] {
+                if !open.is_null() {
+                    CloseHandle(open);
+                }
             }
             CloseHandle(handle);
         }
@@ -481,7 +834,8 @@ mod host {
             && attributes.VendorID == VENDOR
             && PRODUCTS.contains(&attributes.ProductID);
         if ours && let Some(reports) = Reports::for_device(handle) {
-            return Some((handle, reports));
+            let product = attributes.ProductID;
+            return Some((handle, Reports { product, ..reports }));
         }
         // SAFETY: just opened.
         unsafe { CloseHandle(handle) };
@@ -771,5 +1125,112 @@ mod tests {
         let xinput = [Some(a), None, None, None];
         slots(true, xinput, &mut assigned, || panic!("not needed"));
         assert_eq!(assigned, [None; PADS]);
+    }
+
+    fn motors(low: u8, high: u8) -> Motors {
+        Motors { low, high }
+    }
+
+    #[test]
+    fn the_crc_matches_the_standard_check_value() {
+        // CRC-32 of "123456789" is 0xCBF43926: seed '1' then the rest.
+        assert_eq!(crc32(b'1', b"23456789"), 0xCBF4_3926);
+        assert_eq!(crc32(0, &[]), 0xD202_EF8D);
+    }
+
+    #[test]
+    fn speeds_keep_their_high_byte() {
+        assert_eq!(Motors::from_speeds(0xFFFF, 0), motors(255, 0));
+        assert_eq!(Motors::from_speeds(0x8000, 0x4012), motors(0x80, 0x40));
+        assert_eq!(Motors::from_speeds(0x00FF, 0), Motors::default());
+    }
+
+    #[test]
+    fn the_usb_report_sets_the_motors_and_nothing_else() {
+        let report = usb_report(motors(0x80, 0x40), true);
+        assert_eq!(report.len(), 48);
+        assert_eq!(report[0], 0x02);
+        // valid flag 0: haptics select; flag 1: none; motors: right (high
+        // frequency) then left (low); flag 2: improved emulation
+        assert_eq!(&report[1..5], [0x02, 0x00, 0x40, 0x80]);
+        assert_eq!(report[1 + 38], 0x04);
+        let mut rest = report;
+        rest[..5].fill(0);
+        rest[1 + 38] = 0;
+        assert!(rest.iter().all(|&b| b == 0), "no lights, audio or triggers");
+        // older firmware: the compatibility bit, halved motor bytes
+        let report = usb_report(motors(0xFF, 0x41), false);
+        assert_eq!(&report[1..5], [0x03, 0x00, 0x20, 0x7F]);
+        assert_eq!(report[1 + 38], 0);
+        // stopping is a report too, with the same valid bits
+        assert_eq!(&usb_report(Motors::default(), true)[1..5], [0x02, 0, 0, 0]);
+    }
+
+    #[test]
+    fn the_bluetooth_report_has_a_sequence_a_tag_and_a_crc() {
+        // Vectors computed independently (Python's zlib.crc32 over 0xA2
+        // and the first 74 bytes, the layout written out by hand).
+        let report = bluetooth_report(motors(0x80, 0x40), true, 3);
+        assert_eq!(report.len(), 78);
+        assert_eq!(&report[..8], [0x31, 0x30, 0x10, 0x02, 0x00, 0x40, 0x80, 0x00]);
+        assert_eq!(report[3 + 38], 0x04);
+        assert_eq!(report[74..], 0xA1CF_F317_u32.to_le_bytes());
+        let report = bluetooth_report(motors(0xFF, 0x00), false, 15);
+        assert_eq!(&report[..8], [0x31, 0xF0, 0x10, 0x03, 0x00, 0x00, 0x7F, 0x00]);
+        assert_eq!(report[74..], 0xC6B7_DFDD_u32.to_le_bytes());
+        let report = bluetooth_report(Motors::default(), true, 0);
+        assert_eq!(report[74..], 0x97DD_F9E8_u32.to_le_bytes());
+        // the sequence wraps in its nibble and the CRC follows the content
+        let a = bluetooth_report(motors(1, 1), true, 16);
+        let b = bluetooth_report(motors(1, 1), true, 0);
+        assert_eq!(a, b);
+        assert_ne!(
+            bluetooth_report(motors(1, 1), true, 1)[74..],
+            b[74..],
+            "the sequence is covered"
+        );
+    }
+
+    #[test]
+    fn firmware_decides_the_rumble_flavour() {
+        let report = |version: u16| {
+            let mut r = [0u8; 64];
+            r[0] = 0x20;
+            r[44..46].copy_from_slice(&version.to_le_bytes());
+            r
+        };
+        assert!(enhanced_rumble(0x0CE6, Some(&report(0x0224))));
+        assert!(enhanced_rumble(0x0CE6, Some(&report(0x0300))));
+        assert!(enhanced_rumble(0x0CE6, Some(&report(0))));
+        assert!(!enhanced_rumble(0x0CE6, Some(&report(0x0215))));
+        assert!(!enhanced_rumble(0x0CE6, Some(&[0x20; 10])));
+        assert!(!enhanced_rumble(0x0CE6, None));
+        // the pro model has it whatever the report says
+        assert!(enhanced_rumble(0x0DF2, Some(&report(0x0100))));
+        assert!(enhanced_rumble(0x0DF2, None));
+    }
+
+    #[test]
+    fn rumble_is_sent_on_change_rate_limited_and_refreshed_while_running() {
+        use std::time::Duration as D;
+        let (off, weak, strong) = (Motors::default(), motors(0, 90), motors(200, 90));
+        let ms = D::from_millis;
+        // a quiet pad asked for nothing needs nothing; a request goes out
+        assert_eq!(plan(off, None), Plan::Idle);
+        assert_eq!(plan(weak, None), Plan::Send);
+        // a change within the minimum gap waits out the rest of it
+        assert_eq!(plan(strong, Some((weak, ms(4)))), Plan::After(ms(6)));
+        assert_eq!(plan(strong, Some((weak, ms(10)))), Plan::Send);
+        assert_eq!(plan(strong, Some((weak, ms(500)))), Plan::Send);
+        // stopping is a change like any other
+        assert_eq!(plan(off, Some((weak, ms(50)))), Plan::Send);
+        assert_eq!(plan(off, Some((weak, ms(3)))), Plan::After(ms(7)));
+        // unchanged and running: refreshed every second, not before
+        assert_eq!(plan(weak, Some((weak, ms(0)))), Plan::After(ms(1000)));
+        assert_eq!(plan(weak, Some((weak, ms(999)))), Plan::After(ms(1)));
+        assert_eq!(plan(weak, Some((weak, ms(1000)))), Plan::Send);
+        assert_eq!(plan(weak, Some((weak, ms(5000)))), Plan::Send);
+        // unchanged and stopped: nothing, for ever
+        assert_eq!(plan(off, Some((off, ms(60_000)))), Plan::Idle);
     }
 }

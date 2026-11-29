@@ -123,6 +123,41 @@ request.
   ([docs/upscaling.md](docs/upscaling.md)); it is never in this repository or
   a release, and its own licence is the user's to accept.
 
+### 5. DualSense-family HID output report layouts (zlib; GPL-2.0 for reference)
+
+- **File:** [crates/victory-hle/src/modules/gameinput/hid_pad.rs](crates/victory-hle/src/modules/gameinput/hid_pad.rs)
+- **Upstream:** SDL (`src/joystick/hidapi/SDL_hidapi_ps5.c`, libsdl-org/SDL)
+  and the Linux kernel (`drivers/hid/hid-playstation.c`)
+- **Copyright:** SDL: Sam Lantinga and SDL contributors (the year range is in
+  each SDL file's header); the kernel driver: Sony Interactive Entertainment
+  (Roderick Colenbrander), as its header states
+- **License:** SDL is under the zlib license, the kernel driver under
+  `GPL-2.0`. Neither is copied: the rumble output reports (report ids, the
+  valid-flag bits, the motor byte positions, the Bluetooth sequence/tag
+  bytes, the CRC-32 seed byte and the firmware check for the improved
+  rumble) are public layouts of the device's wire format that an
+  implementation must agree on, and the Rust code is written from them. Where
+  SDL's structure was followed (which valid bits rumble sets, the halving of
+  the motor bytes on older firmware) this notice credits it; the zlib notice
+  follows.
+
+  > This software is provided 'as-is', without any express or implied
+  > warranty. In no event will the authors be held liable for any damages
+  > arising from the use of this software.
+  >
+  > Permission is granted to anyone to use this software for any purpose,
+  > including commercial applications, and to alter it and redistribute it
+  > freely, subject to the following restrictions:
+  >
+  > 1. The origin of this software must not be misrepresented; you must not
+  >    claim that you wrote the original software. If you use this software
+  >    in a product, an acknowledgment in the product documentation would be
+  >    appreciated but is not required.
+  > 2. Altered source versions must be plainly marked as such, and must not
+  >    be misrepresented as being the original software.
+  > 3. This notice may not be removed or altered from any source
+  >    distribution.
+
 ## Clean-Room Re-implementations
 
 - [crates/victory-loader/src/console_insn_decode.rs](crates/victory-loader/src/console_insn_decode.rs)

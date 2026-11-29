@@ -87,6 +87,13 @@ pub(crate) fn reserve(len: usize) -> Option<usize> {
     (at != 0).then_some(at)
 }
 
+/// Gives back memory [`reserve`] gave at `at` that nothing was told of.
+pub(crate) fn give_back(at: usize) {
+    use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+    // SAFETY: a whole allocation of `reserve`'s that nothing refers to.
+    unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+}
+
 impl Upload {
     pub(crate) fn new(len: usize) -> Option<Upload> {
         if !low() {

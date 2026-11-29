@@ -541,8 +541,54 @@ fn translate(
     }
 }
 
+/// Which programs the batch takes ([`ray_tracing_role`]).
+#[derive(Clone, Copy, PartialEq)]
+enum Only {
+    All,
+    /// The compute programs of a ray-tracing structure builder.
+    Builder,
+    /// The programs that test structure nodes (they walk the structures).
+    Walks,
+    /// Either.
+    RayTracing,
+}
+
+/// `VICTORY_TRANSLATE_KIND=builder|walks|ray-tracing`: only the compute
+/// programs that keep their root parameters in a spilled user-data table (a
+/// ray-tracing structure builder's), only the programs that test structure
+/// nodes, or both; anything else: every program.
+fn only() -> Only {
+    static ONLY: std::sync::OnceLock<Only> = std::sync::OnceLock::new();
+    *ONLY.get_or_init(|| match std::env::var("VICTORY_TRANSLATE_KIND").as_deref().map(str::trim) {
+        Ok("builder") => Only::Builder,
+        Ok("walks") => Only::Walks,
+        Ok("ray-tracing") => Only::RayTracing,
+        _ => Only::All,
+    })
+}
+
+/// Whether `p` is a structure builder's program (its root parameters in a
+/// spilled table) and whether it tests structure nodes.
+fn ray_tracing_role(p: &NativeProgram) -> (bool, bool) {
+    let walks = victory_shader::gfx10::decode(&p.code)
+        .is_ok_and(|code| code.iter().any(|i| i.name().is_some_and(|n| n.starts_with("image_bvh"))));
+    (victory_shader::spill::is_spilled(p), walks)
+}
+
 fn translate_programs(container: &Container, programs: Vec<NativeProgram>, example: &dyn Fn() -> String, t: &mut Tally, checks: &mut Checks) {
+    let only = only();
     for p in programs {
+        if only != Only::All {
+            let (builder, walks) = ray_tracing_role(&p);
+            let taken = match only {
+                Only::Builder => builder,
+                Only::Walks => walks,
+                _ => builder || walks,
+            };
+            if !taken {
+                continue;
+            }
+        }
         t.programs += 1;
         match victory_shader::spill::build(&p) {
             Ok(program) => {
