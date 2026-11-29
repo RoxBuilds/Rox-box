@@ -435,12 +435,59 @@ fn host_items_and_device() -> (Vec<Item>, bool) {
         let gpu = if software { host::software_gpu() } else { host::gpu() };
         let device = gpu.is_ok();
         items.extend(gpu_items(gpu, software));
+        items.push(sound_item(default_sound_output()));
         (items, device)
     }
     #[cfg(not(windows))]
     {
         items.push(Item::missing("Windows", "this is not Windows", "titles run on Windows 11 (x64)"));
         (items, false)
+    }
+}
+
+/// Whether a sound device's name is a game controller's: a controller
+/// plugged in by USB can offer its own speaker and headphone jack, and
+/// Windows may make it the default output; a title's sound then plays there
+/// and the PC seems silent.
+fn is_controller_sound(name: &str) -> bool {
+    let n = name.to_lowercase();
+    ["controller", "gamepad", "game pad"].iter().any(|w| n.contains(w))
+}
+
+/// The sound output a run's sound goes to: Windows' default output. Its
+/// name is said only when it is a game controller's (names of other devices
+/// can hold a person's name).
+fn sound_item(name: Option<String>) -> Item {
+    match name {
+        Some(name) if is_controller_sound(&name) => Item::warn(
+            "Sound output",
+            format!("Windows sends sound to {name}, a game controller: the title's sound plays there, not on the PC"),
+            "choose your speakers or headphones as the output in Windows' sound settings (the taskbar's speaker icon), or connect the controller by Bluetooth",
+        ),
+        Some(_) => Item::ok("Sound output", "Windows' default output"),
+        None => Item::warn(
+            "Sound output",
+            "Windows names no default sound output: the title runs without sound",
+            "plug in or turn on speakers or headphones, or choose an output in Windows' sound settings",
+        ),
+    }
+}
+
+/// The name of Windows' default sound output (render, console role), if any.
+#[cfg(windows)]
+fn default_sound_output() -> Option<String> {
+    use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
+    use windows::Win32::Media::Audio::{IMMDeviceEnumerator, MMDeviceEnumerator, eConsole, eRender};
+    use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, STGM_READ};
+    // SAFETY: COM on this thread (a second initialisation is harmless), then
+    // interfaces Windows hands out and releases when they are dropped.
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+        let device = devices.GetDefaultAudioEndpoint(eRender, eConsole).ok()?;
+        let store = device.OpenPropertyStore(STGM_READ).ok()?;
+        let name = store.GetValue(&PKEY_Device_FriendlyName).ok()?.to_string();
+        (!name.is_empty()).then_some(name)
     }
 }
 
@@ -657,6 +704,18 @@ pub fn memory_hint(error: &anyhow::Error) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_controller_as_the_sound_output_is_warned_about_and_other_names_are_not_said() {
+        let pad = sound_item(Some("Speakers (Example Wireless Controller)".into()));
+        assert_eq!(pad.state, State::Warn);
+        assert!(pad.detail.contains("Example Wireless Controller"));
+        let speakers = sound_item(Some("Headphones (Someone's Buds)".into()));
+        assert_eq!(speakers.state, State::Ok);
+        assert!(!speakers.detail.contains("Someone"), "another device's name is not said: it can hold a person's name");
+        assert_eq!(sound_item(None).state, State::Warn);
+        assert!(is_controller_sound("Speakers (Xbox Gamepad)") && !is_controller_sound("Speaker (Realtek Audio)"));
+    }
 
     fn pe_head(machine: u16, magic: u16) -> Vec<u8> {
         let mut head = vec![0u8; 0x200];
