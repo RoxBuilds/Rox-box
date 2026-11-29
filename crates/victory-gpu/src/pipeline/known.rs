@@ -1,7 +1,8 @@
 //! Every pipeline the title has ever created, kept on disk
 //! (`VICTORY_PIPELINE_BOOK=1`), and their host pipelines made ahead of a run
-//! (`victory warm`), so that the driver's own cache on disk has them before
-//! a draw asks for one.
+//! (`victory warm`), so that the host pipeline library a run loads (its
+//! settling process, [`use_library`]) and the driver's own cache on disk have
+//! them before a draw asks for one.
 //!
 //! A title may create tens of thousands of pipelines while it loads and
 //! draw with a few thousand of them; which ones is known from earlier runs
@@ -211,10 +212,35 @@ pub fn fingerprint() -> String {
     h.finalize().to_hex()[..16].to_owned()
 }
 
-/// The translations of earlier runs are in `dir` (the pipeline library is
-/// not used: what is made here is the driver's to keep).
+/// The translations of earlier runs are in `dir`. Without [`use_library`]
+/// what is made here is the driver's to keep, and the driver's cache on
+/// disk does not keep it reliably (see [`use_library`]).
 pub fn use_translations(dir: PathBuf) {
     crate::shader_cache::use_shader_cache(dir);
+}
+
+/// What is made here from now on goes into the host pipeline library in
+/// `dir` (the pipelines folder), the one a run loads, under the names a run
+/// looks them up by (the same `HostPipeline::new`): a pipeline in it loads
+/// without our compile, whatever the driver's own cache on disk still holds.
+/// That cache did not hold them: 25 minutes after a warm-up had made them,
+/// 20 of 40 of the pipelines it had made took 140 ms to 2.7 s each again in a
+/// fresh process of the same exe (its file for the exe at 4 GiB), and a run
+/// three minutes after a warm-up had over a thousand pipelines being made at
+/// its start. Loaded from the library in a fresh process, pipelines that
+/// take seconds to compile took a median 10 ms; with the driver's cache
+/// empty (another copy of the exe) 0.5 s, against 6.9 s compiled.
+/// Only one process may do this at a time (the library is saved whole, by
+/// [`save_library`]).
+pub fn use_library(dir: PathBuf) {
+    super::library::use_pipeline_cache(dir);
+}
+
+/// Saves the library of [`use_library`] if pipelines were added to it;
+/// host pipelines made (compiled) and loaded from it so far.
+pub fn save_library() -> (u64, u64) {
+    super::library::save(true);
+    super::host_counts()
 }
 
 /// Makes the host pipelines of those of `which` (numbers in the file) and

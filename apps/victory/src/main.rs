@@ -145,6 +145,11 @@ enum Command {
         /// (What the processes it starts are given.)
         #[arg(long, hide = true)]
         these: Option<String>,
+        /// With --these: the process loads from and stores into the host
+        /// pipeline library a run loads, and saves it at its end (one such
+        /// process at a time). For measuring what a run's creation costs.
+        #[arg(long, requires = "these")]
+        library: bool,
         /// (What the settling process is given: its minutes.)
         #[arg(long, hide = true)]
         settle_for: Option<u64>,
@@ -372,9 +377,9 @@ fn real_main() -> Result<()> {
         }
         Command::Shaders { paths, jobs } => translate::precompile(paths, jobs),
         #[cfg(windows)]
-        Command::Warm { jobs, limit, again, used, settle, settle_max, these, settle_for } => {
+        Command::Warm { jobs, limit, again, used, settle, settle_max, these, library, settle_for } => {
             let settle = settle.then(|| settle_max.unwrap_or(40));
-            warm::run(jobs, limit, again, used, these, settle, settle_for)
+            warm::run(jobs, limit, again, used, these.map(|t| (t, library)), settle, settle_for)
         }
         Command::Run {
             exe,

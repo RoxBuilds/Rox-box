@@ -10,6 +10,11 @@
 //! Whether a pass that ends is kept (the next run's background threads then
 //! stay quiet) is what this finds out.
 //!
+//! The settling process also puts what it makes into the host pipeline library
+//! the run loads (`VICTORY_WARM_LIBRARY`, [`into_library`]): the driver's cache
+//! on disk did not keep the warm-up's pipelines for the run, and a pipeline in
+//! the library loads under the run's own name for it with no compile.
+//!
 //! A warm-up that made pipelines (or settled) names the exe that made them in
 //! [`STAMP`], which `scripts\play.ps1` compares with the exe it runs.
 
@@ -45,13 +50,13 @@ pub fn run(
     limit: Option<usize>,
     again: bool,
     used: bool,
-    these: Option<String>,
+    these: Option<(String, bool)>,
     settle: Option<u64>,
     settle_for: Option<u64>,
 ) -> Result<()> {
     let dir = folder()?;
-    if let Some(these) = these {
-        return make(&dir, &these);
+    if let Some((these, library)) = these {
+        return make(&dir, &these, library);
     }
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
     let jobs = jobs.unwrap_or(cores * 2 / 3).max(1);
@@ -336,6 +341,13 @@ fn keep(dir: &Path, minutes: u64, jobs: usize) -> Result<()> {
     let making = AtomicBool::new(true);
     let cfg = victory_core::Config::load()?;
     known::use_translations(cfg.cache_subdir("shaders")?);
+    // `VICTORY_WARM_LIBRARY=0`: the settling process leaves the host pipeline
+    // library alone, as before (the run then has only the driver's cache).
+    // On by default: what it makes goes into the library the run loads.
+    let library = into_library(std::env::var_os("VICTORY_WARM_LIBRARY").as_deref());
+    if library {
+        known::use_library(dir.to_path_buf());
+    }
     let keys = known::keys(dir);
     let early = std::fs::read_to_string(dir.join("early-pipelines.txt")).unwrap_or_default();
     let early: HashSet<&str> = early.lines().collect();
@@ -349,13 +361,19 @@ fn keep(dir: &Path, minutes: u64, jobs: usize) -> Result<()> {
     }
     let began = Instant::now();
     let (done, none) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let times = Mutex::new(Vec::with_capacity(which.len()));
     let kept: Vec<known::Kept> = std::thread::scope(|s| {
-        let (done, none, all, making) = (&done, &none, which.len(), &making);
+        let (done, none, all, making, times) = (&done, &none, which.len(), &making, &times);
         s.spawn(move || {
             while making.load(Ordering::Relaxed) {
                 if Instant::now() >= deadline {
                     let done = done.load(Ordering::Relaxed);
                     println!("settle: {minutes} min passed while the pipelines were being made ({done} of {all})");
+                    if library {
+                        // What was made so far is the next run's.
+                        let (made, loaded) = known::save_library();
+                        println!("settle: pipeline library saved: {made} compiled and stored, {loaded} loaded from it");
+                    }
                     let _ = std::io::stdout().flush();
                     std::process::exit(1);
                 }
@@ -367,7 +385,8 @@ fn keep(dir: &Path, minutes: u64, jobs: usize) -> Result<()> {
             .map(|part| {
                 s.spawn(move || {
                     known::make_kept(dir, part, |_, came| {
-                        if let Some((_, there)) = came {
+                        if let Some((ms, there)) = came {
+                            lock(times).push(ms);
                             none.fetch_add(usize::from(!there), Ordering::Relaxed);
                             let n = done.fetch_add(1, Ordering::Relaxed) + 1;
                             if n % 500 == 0 {
@@ -384,13 +403,26 @@ fn keep(dir: &Path, minutes: u64, jobs: usize) -> Result<()> {
     })
     .map_err(|_| anyhow::anyhow!("a thread that made pipelines to keep failed"))?;
     let pipelines: usize = kept.iter().map(known::Kept::len).sum();
+    let times = times.into_inner().unwrap_or_else(|e| e.into_inner());
     println!(
-        "settle: {pipelines} of {} pipelines made and kept in {:.0} s ({} have no host pipeline); the driver's \
-         background threads are watched now, to {minutes} min from the start at most",
+        "settle: {pipelines} of {} pipelines made and kept in {:.0} s ({} have no host pipeline; ms each: {}); the \
+         driver's background threads are watched now, to {minutes} min from the start at most",
         which.len(),
         began.elapsed().as_secs_f64(),
-        none.into_inner()
+        none.into_inner(),
+        Spread::of(times)
     );
+    if library {
+        let saving = Instant::now();
+        let (made, loaded) = known::save_library();
+        println!(
+            "settle: pipeline library saved in {:.1} s: {made} compiled and stored, {loaded} loaded from it (the run \
+             loads these without a compile)",
+            saving.elapsed().as_secs_f64()
+        );
+    } else {
+        println!("settle: VICTORY_WARM_LIBRARY=0: the pipeline library is not written; the run relies on the driver's cache");
+    }
     watch(deadline, minutes, pipelines);
     // Without what a run's end does, as `make` (and the pipelines are not let go
     // one by one: they stay alive to the end).
@@ -504,6 +536,41 @@ impl Quiet {
     }
 }
 
+/// Whether the settling process puts what it makes into the host pipeline
+/// library the run loads (`known::use_library`), by `VICTORY_WARM_LIBRARY`'s
+/// value: unless it is `0`. The driver's cache on disk alone did not keep the
+/// warm-up's pipelines for the run (half of them were compiled again in a
+/// fresh process 25 minutes later); one loaded from the library is not
+/// (a median 10 to 13 ms each, measured in a fresh process after a settle).
+fn into_library(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_none_or(|v| v != "0")
+}
+
+/// Milliseconds a pipeline took, in short: median, 90th percentile, mean,
+/// most (all 0 for none).
+#[derive(Debug, PartialEq)]
+struct Spread {
+    median: f64,
+    p90: f64,
+    mean: f64,
+    most: f64,
+}
+
+impl Spread {
+    fn of(mut times: Vec<f64>) -> Spread {
+        times.sort_by(f64::total_cmp);
+        let at = |q: f64| times.get((times.len() as f64 * q) as usize).copied().unwrap_or(0.0);
+        let mean = if times.is_empty() { 0.0 } else { times.iter().sum::<f64>() / times.len() as f64 };
+        Spread { median: at(0.5), p90: at(0.9), mean, most: times.last().copied().unwrap_or(0.0) }
+    }
+}
+
+impl std::fmt::Display for Spread {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "median {:.1}, p90 {:.1}, mean {:.1}, most {:.0}", self.median, self.p90, self.mean, self.most)
+    }
+}
+
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -565,11 +632,15 @@ fn child(these: &[usize], mut each: impl FnMut(usize, f64, bool)) -> (usize, Opt
     (made, Some(why))
 }
 
-/// What such a process does.
-fn make(dir: &Path, these: &str) -> Result<()> {
+/// What such a process does; with `library` (`--library`) through the
+/// pipeline library a run loads, saved at the end.
+fn make(dir: &Path, these: &str, library: bool) -> Result<()> {
     let these: Vec<usize> = these.split(',').map(|n| n.parse().context("--these")).collect::<Result<_>>()?;
     let cfg = victory_core::Config::load()?;
     victory_hle::known_pipelines::use_translations(cfg.cache_subdir("shaders")?);
+    if library {
+        known::use_library(dir.to_path_buf());
+    }
     let mut out = std::io::stdout();
     known::make(dir, &these, |n, came| {
         let told = match came {
@@ -581,7 +652,11 @@ fn make(dir: &Path, these: &str) -> Result<()> {
             std::process::exit(1);
         }
     });
-    // Without what a run's end does (nothing to save, the host's threads).
+    if library {
+        let (made, loaded) = known::save_library();
+        let _ = writeln!(out, "library: {made} compiled and stored, {loaded} loaded from it");
+    }
+    // Without what a run's end does (nothing else to save, the host's threads).
     let _ = out.flush();
     std::process::exit(0)
 }
@@ -589,6 +664,25 @@ fn make(dir: &Path, these: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The settling process writes the library unless the switch is 0.
+    #[test]
+    fn the_library_is_written_unless_its_switch_is_zero() {
+        use std::ffi::OsStr;
+        assert!(into_library(None));
+        assert!(into_library(Some(OsStr::new("1"))));
+        assert!(into_library(Some(OsStr::new(""))));
+        assert!(!into_library(Some(OsStr::new("0"))));
+    }
+
+    /// The spread of times: sorted first, none is all zeros.
+    #[test]
+    fn the_spread_of_times() {
+        let s = Spread::of(vec![9.0, 1.0, 5.0, 3.0, 7.0, 2.0, 4.0, 6.0, 8.0, 10.0]);
+        assert_eq!(s, Spread { median: 6.0, p90: 10.0, mean: 5.5, most: 10.0 });
+        assert_eq!(s.to_string(), "median 6.0, p90 10.0, mean 5.5, most 10");
+        assert_eq!(Spread::of(Vec::new()), Spread { median: 0.0, p90: 0.0, mean: 0.0, most: 0.0 });
+    }
 
     /// Another build of the exe warms again, though the translator is the same.
     #[test]
