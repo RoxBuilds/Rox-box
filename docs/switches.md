@@ -4,7 +4,7 @@ Every `VICTORY_*` environment variable the source reads. This file is generated 
 
 To add a switch, write it in the code (`switch::on`, `toggled!` or a value read), describe it in a comment directly above the read, and run `cargo xtask switches`. `cargo xtask switches --check` (and `cargo test`) fail when this file is stale. `scripts\play.ps1` clears every other `VICTORY_*` variable; see [ARCHITECTURE.md](../ARCHITECTURE.md#configuration-and-switches).
 
-528 switches: 9 paths, 22 in `victory`, 6 in `victory-core`, 1 in `victory-formats`, 401 in `victory-gpu`, 34 in `victory-hle`, 9 in `victory-loader`, 46 in `victory-shader`.
+530 switches: 9 paths, 22 in `victory`, 6 in `victory-core`, 1 in `victory-formats`, 402 in `victory-gpu`, 34 in `victory-hle`, 9 in `victory-loader`, 47 in `victory-shader`.
 
 How to read the tables:
 
@@ -124,6 +124,7 @@ Folders and files, also settable under `[paths]` in `victory.toml` (the environm
 | `VICTORY_CARD_ACCOUNTING` | value |  |  | `crates/victory-gpu/src/draw.rs` |
 | `VICTORY_CARD_ALL` | value |  | Whether every title buffer's copy has two sides, however small (`VICTORY_CARD_ALL=1`; off by default). A copy with one side, in the PC's memory, is what the card reads while our refreshes write it: a submission that is prepared changes it under the ones in the air ahead of it. The title's CPU does not write what they still read, but its own buffer copies are done by us at preparing... | `crates/victory-gpu/src/shadow.rs` |
 | `VICTORY_CARD_AWAKE` | value | `0` built in, not with -Safe<br>`1`<br>`0` with -Fast |  | `crates/victory-gpu/src/host/awake.rs` |
+| `VICTORY_CARD_BAIL_MS` | value |  | `VICTORY_CARD_BAIL_MS`: milliseconds the card may finish nothing of ours, with work queued, before compute loops are told to leave at once (`VICTORY_CARD_BAIL`); unset 2000 (Windows' own time for a hung card), `0` never (as before). | `crates/victory-gpu/src/host/bail.rs` |
 | `VICTORY_CARD_BUFFERS` | value |  | Whether the host copies of big title buffers are in the card's own memory (on by default since testing showed it holds: a skinning list ran ten times faster on the card; `VICTORY_CARD_BUFFERS=0` keeps every copy in the PC's memory, as before. Read when a copy is made, so it takes a fresh start). Every host copy was a buffer in the PC's memory that the card reads and writes over the bus, so... | `crates/victory-gpu/src/shadow.rs` |
 | `VICTORY_CARD_BUFFERS_MB` | value |  |  | `crates/victory-gpu/src/shadow.rs` |
 | `VICTORY_CARD_BUFFERS_MIN_KB` | value | `64` built in, not with -Safe | `VICTORY_CARD_BUFFERS_MIN_KB` (after fxceless c36971b2) says the least size in KiB, so that it can go under 1 MiB: 64 is every title buffer. Copies under 1 MiB are nearly all there are and few bytes; in the PC's memory every load, store and atomic a shader does on them crosses the bus. | `crates/victory-gpu/src/shadow.rs` |
@@ -539,6 +540,7 @@ Folders and files, also settable under `[paths]` in `victory.toml` (the environm
 |---|---|---|---|---|
 | `VICTORY_BVH_BOUNDS` | value<br>shader cache key |  | Whether the structure builder's accesses through its root views stay near them, and a size in a structure's header that cannot be one counts as none (`VICTORY_BVH_BOUNDS=0`: neither). Part of the translation: the shader cache keys on it. | `crates/victory-shader/src/emit/mod.rs` |
 | `VICTORY_BVH_FENCES` | value<br>shader cache key |  | Whether buffer atomics of the ray-tracing structure builder stand between two fences (`VICTORY_BVH_FENCES=0`: they do not). Part of the translation: the shader cache keys on it. | `crates/victory-shader/src/emit/mod.rs` |
+| `VICTORY_CARD_BAIL` | value<br>shader cache key |  | `VICTORY_CARD_BAIL`: compute programs read the host's bail word as they start and hold their loops to a few rounds while it is set (on unless `0`; `0`: no read, every loop to its own limit, as before). | `crates/victory-shader/src/emit/mod.rs` |
 | `VICTORY_DESC_WHY` | value<br>shader cache key |  |  | `crates/victory-shader/src/emit/lower.rs` |
 | `VICTORY_DXIL` | value<br>shader cache key |  | Where `dxil.dll` is looked for. | `crates/victory-core/src/report.rs`<br>`crates/victory-shader/src/emit/validator.rs` |
 | `VICTORY_EARLY_DEPTH` | value<br>shader cache key |  | `VICTORY_EARLY_DEPTH=1`: a pixel program whose console code tests depth and stencil before it runs (\[`DEPTH_BEFORE_SHADER`\]) gets D3D12's early depth-stencil test too (DXIL shader flag ForceEarlyDepthStencil). The translator read the console's control word but did not use it: wherever such a program writes to unordered views or discards, the host tests depth after it, so its writes to... | `crates/victory-shader/src/emit/mod.rs` |

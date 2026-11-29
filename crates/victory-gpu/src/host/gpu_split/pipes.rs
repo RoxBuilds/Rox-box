@@ -538,6 +538,15 @@ pub(crate) fn loop_cuts_gpu() -> Option<u64> {
     cuts::buffer().map(|b| b.gpu)
 }
 
+/// Raises (`up`) or clears the bail word of the buffer of cut loops
+/// (`victory_shader::emit::card_bail`); nothing while no dispatch has bound
+/// the buffer yet (no program can be reading it).
+pub(crate) fn card_bail(up: bool) {
+    if let Some(b) = cuts::made() {
+        b.bail(up);
+    }
+}
+
 /// The buffer compute lanes cut at the loop limit count themselves in, by
 /// their program's dword (`victory_shader::emit::loop_cut_slot`): read and
 /// cleared once a second by the frame line, which says which pipelines' loops
@@ -562,8 +571,23 @@ mod cuts {
     // SAFETY: as above.
     unsafe impl Sync for Buffer {}
 
+    impl Buffer {
+        /// The bail word ([`victory_shader::emit::BAIL_WORD`]): 1 up, 0 down.
+        pub(super) fn bail(&self, up: bool) {
+            // SAFETY: inside the mapping; the card only reads this word.
+            let word = unsafe { &*self.words.add(victory_shader::emit::BAIL_WORD as usize) };
+            word.store(u32::from(up), Ordering::Release);
+        }
+    }
+
+    static BUFFER: OnceLock<Option<Buffer>> = OnceLock::new();
+
+    /// The buffer if a dispatch has made it ([`buffer`]), without making it.
+    pub(super) fn made() -> Option<&'static Buffer> {
+        BUFFER.get().and_then(Option::as_ref)
+    }
+
     pub(super) fn buffer() -> Option<&'static Buffer> {
-        static BUFFER: OnceLock<Option<Buffer>> = OnceLock::new();
         BUFFER
             .get_or_init(|| {
                 let host = crate::host::host()?;

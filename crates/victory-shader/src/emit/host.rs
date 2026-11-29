@@ -17,6 +17,13 @@ pub struct Host {
     pub device: ID3D12Device,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The bail word ([`super::BAIL_WORD`]) the buffer of cut loops holds as
+    /// a test's dispatch starts (0: none, as the host leaves it).
+    pub(super) static BAIL_IN_TESTS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
 /// The root parameter of the buffer of cut loops (`SLOT_LOOP_CUTS`) in the
 /// root signatures [`Host::root_signature_for`] made, by the signature's
 /// address: [`Host::dispatch`] binds a buffer there and returns it last.
@@ -1496,6 +1503,14 @@ impl Host {
                     D3D12_RESOURCE_STATE_COMMON,
                 )?;
                 let rb = make(D3D12_HEAP_TYPE_READBACK, &buffer(bytes, D3D12_RESOURCE_FLAG_NONE), D3D12_RESOURCE_STATE_COPY_DEST)?;
+                // The host's bail word, as a test asks ([`BAIL_IN_TESTS`]).
+                let bail = BAIL_IN_TESTS.get();
+                if bail != 0 {
+                    let word = upload(&[bail])?;
+                    list.CopyBufferRegion(&b, 0, &word, 0, 4);
+                    list.ResourceBarrier(&[transition(&b, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+                    keep.push(word);
+                }
                 list.SetComputeRootUnorderedAccessView(param, b.GetGPUVirtualAddress());
                 uavs.push((b, None, n, rb));
             }

@@ -449,6 +449,50 @@ fn a_poll_loop_has_its_own_limit_and_cut_lanes_are_counted() {
     }
 }
 
+/// The host's bail word (`VICTORY_CARD_BAIL`): a poll of a flag no one sets,
+/// which runs to the poll loops' limit with the word down, leaves after
+/// [`super::BAIL_ROUNDS`] rounds with it up, and its cut lane is counted as
+/// before. (With `VICTORY_CARD_BAIL=0` or `VICTORY_LOOP_CUTS=0` the program
+/// reads no word and runs to its limit either way.)
+#[test]
+fn a_raised_bail_word_holds_a_poll_to_a_few_rounds() {
+    let mut words = TABLE.to_vec();
+    words.extend([
+        0xBE84_0380, // s_mov_b32 s4, 0
+        0x8104_8104, // s_add_i32 s4, s4, 1
+        0xE030_4008, // buffer_load_dword v3, off, s[20:23], 0 offset:8 glc
+        0x8005_0300,
+        0xBF8C_3F70, // s_waitcnt vmcnt(0)
+        0x7D84_0680, // v_cmp_eq_u32 vcc, 0, v3
+        0xBF87_FFFA, // s_cbranch_vccnz (back to the add)
+        0x7E08_0204, // v_mov_b32 v4, s4
+        0xE070_0000, // buffer_store_dword v4, off, s[20:23], 0
+        0x8005_0400,
+        0xBF81_0000, // s_endpgm
+    ]);
+    let shader = build(&words, (8, 0)).expect("translates");
+    let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let slot = super::loop_cut_slot(&code) as usize;
+    let polls = super::poll_loop_limit().unwrap_or(1 << 12);
+    let texel = [[0.0; 4]; 1];
+    let views = [View::Texture(1, 1, &texel), View::Texture(1, 1, &texel), View::RawUav(3)];
+    let bails = super::card_bail();
+    for (up, limit) in [(0, polls), (1, if bails { super::BAIL_ROUNDS } else { polls })] {
+        super::host::BAIL_IN_TESTS.set(up);
+        let ran = run_all(&shader, &views, [1, 1, 1]);
+        super::host::BAIL_IN_TESTS.set(0);
+        for (label, got) in ran {
+            let rounds = got[0][0];
+            assert!(rounds == limit || rounds + 1 == limit, "{label}, word {up}: {rounds} rounds, the limit {limit}");
+            if super::loop_cuts() {
+                let cuts = got.last().expect("the buffer of cut loops");
+                assert_eq!(cuts[slot], 1, "{label}, word {up}: one lane cut");
+                assert_eq!(cuts[super::BAIL_WORD as usize], up, "{label}: the word is the host's, left as it was");
+            }
+        }
+    }
+}
+
 /// A buffer picked from the view heap and read as raw bytes is read at the
 /// host's raw twin of its slot, when the host keeps some; an index past the
 /// title's slots reads the last twin, not a slot of something else.
