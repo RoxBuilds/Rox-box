@@ -17,6 +17,18 @@ pub struct Host {
     pub device: ID3D12Device,
 }
 
+/// The root parameter of the buffer of cut loops (`SLOT_LOOP_CUTS`) in the
+/// root signatures [`Host::root_signature_for`] made, by the signature's
+/// address: [`Host::dispatch`] binds a buffer there and returns it last.
+static LOOP_CUTS_PARAMS: std::sync::Mutex<Vec<(usize, u32)>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn loop_cuts_param(root: &ID3D12RootSignature) -> Option<u32> {
+    let at = root.as_raw() as usize;
+    let params = LOOP_CUTS_PARAMS.lock().unwrap_or_else(|e| e.into_inner());
+    params.iter().find(|p| p.0 == at).map(|p| p.1)
+}
+
 /// What the stage declares that a pipeline must match.
 fn sig(dxil: &[u8], fourcc: FourCC) -> Result<Vec<SigElement>, String> {
     let c = Container::parse(dxil).map_err(|e| e.to_string())?;
@@ -174,7 +186,11 @@ impl Host {
             .collect();
         views.sort_unstable();
         views.dedup();
+        let mut cuts = None;
         for (slot, kind) in views {
+            if (slot, kind) == (super::SLOT_LOOP_CUTS, 2) {
+                cuts = Some(params.len() as u32);
+            }
             params.push(D3D12_ROOT_PARAMETER1 {
                 ParameterType: match kind {
                     1 => D3D12_ROOT_PARAMETER_TYPE_SRV,
@@ -249,7 +265,12 @@ impl Host {
                 blob.GetBufferPointer().cast::<u8>(),
                 blob.GetBufferSize(),
             );
-            self.device.CreateRootSignature(0, bytes).map_err(err)
+            let root: ID3D12RootSignature = self.device.CreateRootSignature(0, bytes).map_err(err)?;
+            let at = root.as_raw() as usize;
+            let mut params = LOOP_CUTS_PARAMS.lock().unwrap_or_else(|e| e.into_inner());
+            params.retain(|p| p.0 != at);
+            params.extend(cuts.map(|param| (at, param)));
+            Ok(root)
         }
     }
 
@@ -1463,6 +1484,20 @@ impl Host {
                         keep.push(b);
                     }
                 }
+            }
+            // The buffer of cut loops, when the program counts them: zeroed,
+            // and returned after the views' UAVs.
+            if let Some(param) = loop_cuts_param(root) {
+                let n = super::LOOP_CUTS;
+                let bytes = u64::from(n) * 4;
+                let b = make(
+                    D3D12_HEAP_TYPE_DEFAULT,
+                    &buffer(bytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
+                    D3D12_RESOURCE_STATE_COMMON,
+                )?;
+                let rb = make(D3D12_HEAP_TYPE_READBACK, &buffer(bytes, D3D12_RESOURCE_FLAG_NONE), D3D12_RESOURCE_STATE_COPY_DEST)?;
+                list.SetComputeRootUnorderedAccessView(param, b.GetGPUVirtualAddress());
+                uavs.push((b, None, n, rb));
             }
             let [x, y, z] = d.groups;
             list.Dispatch(x, y, z);

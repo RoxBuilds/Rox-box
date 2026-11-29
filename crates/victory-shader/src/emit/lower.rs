@@ -458,6 +458,13 @@ struct Lower<'a> {
     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
     /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
     abort: Option<usize>,
+    /// Heads of the poll loops (`crate::loops::poll_heads`; with
+    /// `VICTORY_POLL_LOOP_SCOPE=reads` of the loops that may wait on memory,
+    /// `crate::loops::waiting_heads`), which have a limit of their own
+    /// ([`super::poll_loop_limit`]).
+    waiting: HashSet<usize>,
+    /// The count and the limit [`Lower::count_iteration`] made last.
+    last_count: Option<(V, V)>,
     /// See [`Lowered::waits`].
     waits: super::bitcode::Waits,
 }
@@ -1600,6 +1607,13 @@ pub fn set_host_max_wave(lanes: u32) {
     HOST_MAX_WAVE.store(lanes, std::sync::atomic::Ordering::Relaxed);
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The raw buffers the last program lowered on this thread loads as
+    /// globally coherent ([`Lower::coherent`]), for tests.
+    pub(super) static COHERENT_LOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 thread_local! {
     /// See [`take_needs`].
     static NEEDS: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -2593,6 +2607,8 @@ impl<'a> Lower<'a> {
             code_table: None,
             counters: HashMap::new(),
             abort: None,
+            waiting: HashSet::new(),
+            last_count: None,
             waits: Default::default(),
         }
     }
@@ -3222,6 +3238,14 @@ impl<'a> Lower<'a> {
             }
         }
         self.find_coherent();
+        if self.compute_program() && super::poll_loop_limit().is_some() {
+            let heads = if super::poll_loop_scope_reads() {
+                crate::loops::waiting_heads(self.x.p)
+            } else {
+                crate::loops::poll_heads(self.x.p)
+            };
+            self.waiting = heads.into_iter().collect();
+        }
         let order = crate::ir::reverse_postorder(&p.blocks);
         for (n, &b) in order.iter().enumerate() {
             self.rpo[b] = n;
@@ -3869,8 +3893,19 @@ impl<'a> Lower<'a> {
         Some((a.param, a.offset + 4 * u32::from(*first)))
     }
 
-    /// See [`Lower::coherent`].
+    /// See [`Lower::coherent`]. A load a poll loop waits on
+    /// (`crate::loops::polled_reads`: an address the loop does not change,
+    /// the way out decided by what it read) is one too, with or without GLC
+    /// (`VICTORY_POLL_COHERENT`, [`super::poll_coherent`]): without, the
+    /// host's compiler may read it once before the loop, or the card from a
+    /// cache that never sees the other group's write, and the loop then
+    /// runs to the loop limit.
     fn find_coherent(&mut self) {
+        let polled: HashSet<(usize, usize)> = if super::poll_coherent() {
+            crate::loops::polled_reads(self.x.p).into_iter().collect()
+        } else {
+            HashSet::new()
+        };
         let found: Vec<_> = self
             .x
             .res
@@ -3878,12 +3913,14 @@ impl<'a> Lower<'a> {
             .iter()
             .filter(|d| {
                 let i = &self.x.p.blocks[d.site.0].insts[d.site.1];
-                matches!(&i.fields, Fields::Buffer { cache, .. } if cache.glc)
+                matches!(&i.fields, Fields::Buffer { cache, .. } if cache.glc || polled.contains(&d.site))
                     && i.name().starts_with("buffer_load_dword")
                     && self.used_kind(&d.source).is_some_and(|u| u.kind == ResourceType::Uav)
             })
             .filter_map(|d| self.entry(&d.source))
             .collect();
+        #[cfg(test)]
+        COHERENT_LOADS.set(found.len());
         self.coherent.extend(found);
     }
 
@@ -13772,13 +13809,22 @@ impl<'a> Lower<'a> {
                 // A back edge is taken only below the iteration limit.
                 let back =
                     |l: &Self, to: usize| l.counters.contains_key(&to) && l.rpo[to] <= l.rpo[b];
+                // A lane the limit takes out leaves by the loop's own exit
+                // and goes on after the loop with what it has; it is counted
+                // as cut (`VICTORY_LOOP_CUTS`) where it would have gone round.
                 // (No `xor` of a compare: a loop exit testing one hung the
                 // AMD driver.)
                 let cond = if back(self, taken) {
                     let ok = self.count_iteration(taken, pred::IULT);
+                    let over = self.over_limit(taken);
+                    let cut = self.s.m.bin(self.cur, Bin::And, cond, over);
+                    self.count_cut(b, taken, cut);
                     self.s.m.bin(self.cur, Bin::And, cond, ok)
                 } else if back(self, not_taken) {
                     let stop = self.count_iteration(not_taken, pred::IUGE);
+                    let f = self.s.m.bool(false);
+                    let cut = self.s.m.select(self.cur, cond, f, stop);
+                    self.count_cut(b, not_taken, cut);
                     self.s.m.bin(self.cur, Bin::Or, cond, stop)
                 } else {
                     cond
@@ -13845,13 +13891,19 @@ impl<'a> Lower<'a> {
         // frames, in a mesh draw; with every loop cut at 64 it ran longer.
         // Raise them again once shaders stop reading data that is not there
         // yet.)
+        // A compute poll loop (a wait for another group's flag) has a limit
+        // of its own (`VICTORY_POLL_LOOP_LIMIT`): cut at 4,096 rounds
+        // it left its group's stores undone while the producer was still at
+        // work, a run of groups' tiles of the picture unwritten.
         let limit = match super::loop_limit() {
             LOOP_LIMIT if self.s.pixel => 1 << 7,
             LOOP_LIMIT if self.s.mesh.is_some() || self.s.threads.is_none() => 1 << 8,
+            LOOP_LIMIT if self.waiting.contains(&to) => super::poll_loop_limit().unwrap_or(1 << 12),
             LOOP_LIMIT => 1 << 12,
             named => named,
         };
         let limit = self.s.m.i32(limit);
+        self.last_count = Some((next, limit));
         self.counters
             .get_mut(&to)
             .expect("header")
@@ -13860,6 +13912,43 @@ impl<'a> Lower<'a> {
         let over = self.s.m.cmp(c, p, next, limit);
         self.s.m.tag(over, Tag::Counter);
         over
+    }
+
+    /// The compare of the count [`Lower::count_iteration`] just made for the
+    /// back edge to `to` with the limit: at or above it.
+    fn over_limit(&mut self, to: usize) -> V {
+        let c = self.cur;
+        let (next, limit) = self.last_count.expect("a count just made");
+        debug_assert!(self.counters.contains_key(&to));
+        self.s.m.cmp(c, pred::IUGE, next, limit)
+    }
+
+    /// In a compute program that counts its cut loops (`VICTORY_LOOP_CUTS`):
+    /// a lane where `cut` (the limit stops it going round the loop of IR
+    /// block `b`'s back edge to `to`) adds 1 at its program's dword of the
+    /// buffer of cut loops. The branch then leaves from the block after the
+    /// count, which becomes `b`'s last and the edge's source.
+    fn count_cut(&mut self, b: usize, to: usize, cut: V) {
+        if !(self.compute_program() && super::loop_cuts()) {
+            return;
+        }
+        let h = self.s.root_uav_handle(super::SLOT_LOOP_CUTS);
+        let at = self.begin_guarded(Some(cut));
+        self.add_cut(self.cur, h);
+        self.end_guarded(at, &[]);
+        if let Some(last) = self.counters.get_mut(&to).and_then(|c| c.1.last_mut()) {
+            last.1 = self.cur;
+        }
+        self.tail[b] = Some(self.cur);
+    }
+
+    /// The count of a cut lane, in DXIL block `block`.
+    fn add_cut(&mut self, block: usize, h: V) {
+        let slot = super::loop_cut_slot(&self.x.native.code);
+        let (add, byte, one) = (self.s.m.i32(0), self.s.m.i32(4 * slot), self.s.m.i32(1));
+        let iu = self.s.m.undef(self.s.t.i32);
+        let i32t = self.s.t.i32;
+        self.s.op(block, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[h, add, byte, iu, iu, one]);
     }
 
     /// The block a lane stopped by [`LOOP_LIMIT`] leaves through.
@@ -13873,9 +13962,20 @@ impl<'a> Lower<'a> {
             self.s
                 .op(a, "discard", Attr::NoUnwind, self.s.t.void, 82, &[t]);
         }
+        if self.compute_program() && super::loop_cuts() {
+            // The lane counts itself in the host's buffer of cut loops, at
+            // its program's dword (`VICTORY_LOOP_CUTS`).
+            let h = self.s.root_uav_handle(super::SLOT_LOOP_CUTS);
+            self.add_cut(a, h);
+        }
         self.s.m.terminate(a, Term::Ret);
         self.abort = Some(a);
         a
+    }
+
+    /// A compute program (not a pixel, vertex or mesh one).
+    fn compute_program(&self) -> bool {
+        !self.s.pixel && self.s.mesh.is_none() && self.s.threads.is_some()
     }
 
     /// The DXIL block a branch from IR block `from` to `to` goes to.

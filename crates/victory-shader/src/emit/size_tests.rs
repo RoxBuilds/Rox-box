@@ -4,7 +4,7 @@
 //! on the host GPU and WARP.
 
 use super::host::{Stride, View};
-use super::waterfall_tests::run;
+use super::waterfall_tests::{run, run_all, run_groups};
 use super::{HostShader, lower, validator};
 use crate::native::{
     ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
@@ -15,6 +15,11 @@ use crate::{ShaderError, io, ir, resource, structure};
 /// s0 and the view heap at s1; `srv`: the dwords and the stride of the used
 /// resource at the table's first entry (the third is a raw UAV).
 fn build(words: &[u32], srv: (u8, u32)) -> Result<HostShader, ShaderError> {
+    build_with(words, srv, 2 << 1)
+}
+
+/// [`build`] with the program's `COMPUTE_PGM_RSRC2` (system SGPRs after s1).
+fn build_with(words: &[u32], srv: (u8, u32), rsrc2: u32) -> Result<HostShader, ShaderError> {
     let param = |root, user_data| RootParam {
         root,
         table_offset_dwords: 0,
@@ -43,7 +48,7 @@ fn build(words: &[u32], srv: (u8, u32)) -> Result<HostShader, ShaderError> {
             range(ResourceType::Uav, 16, 4, 0),
         ],
         io: StageIo::Cs(ComputeIo {
-            rsrc2: 2 << 1,
+            rsrc2,
             threads: [1, 1, 1],
         }),
         code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
@@ -296,6 +301,150 @@ fn a_buffer_loaded_past_the_cache_is_coherent() {
     for shader in [&plain, &coherent] {
         for (label, got) in run(shader, &views) {
             assert_eq!(got[..3], [11, 0, 11], "{label}");
+        }
+    }
+}
+
+/// Producers and consumers polling memory: each of two groups stores 11 at
+/// its own flag (bytes 8 and 12), then waits until it reads 11 at the other
+/// group's (a load without GLC, the way out decided by what it read) and
+/// stores the rounds it took and what it read (bytes 16 and 20 for group 0,
+/// 24 and 28 for group 1). The polled load is globally coherent on the host
+/// as one past the cache is (`VICTORY_POLL_COHERENT`), so a poll ends when
+/// the other group's store arrives. Groups need not run side by side (WARP
+/// may run one after the other): a group that polls before the other one
+/// has run leaves at the loop limit and stores nothing, so the test asks
+/// that a group read the other's store well inside the limit, and that no
+/// group stored anything else.
+#[test]
+fn a_poll_of_another_groups_store_ends_when_the_store_arrives() {
+    let program = |load: u32, round: u32| {
+        let mut words = vec![0xBE98_0302u32]; // s_mov_b32 s24, s2 (the group)
+        words.extend_from_slice(TABLE);
+        words.extend([
+            0x8F1A_8218, // s_lshl_b32 s26, s24, 2 (its flag)
+            0x809B_1A84, // s_sub_u32 s27, 4, s26 (the other group's)
+            0x8F1C_8318, // s_lshl_b32 s28, s24, 3 (its results)
+            0x7E04_028B, // v_mov_b32 v2, 11
+            0xE070_0008, // buffer_store_dword v2, off, s[20:23], s26 offset:8
+            0x1A05_0200,
+            0xBE84_0380, // s_mov_b32 s4, 0
+            0x8104_8104, // s_add_i32 s4, s4, 1
+            load,        // buffer_load_dword v3, off, s[20:23], s27 offset:8
+            0x1B05_0300,
+            0xBF8C_3F70, // s_waitcnt vmcnt(0)
+            0x7D84_0680, // v_cmp_eq_u32 vcc, 0, v3
+            round,       // s_cbranch_vccnz (back to the add), or s_nop
+            0x7E0A_0503, // v_readfirstlane_b32 s5, v3
+            0x7E08_0204, // v_mov_b32 v4, s4
+            0x7E0A_0205, // v_mov_b32 v5, s5
+            0xE070_0010, // buffer_store_dword v4, off, s[20:23], s28 offset:16
+            0x1C05_0400,
+            0xE070_0014, // buffer_store_dword v5, off, s[20:23], s28 offset:20
+            0x1C05_0500,
+            0xBF81_0000, // s_endpgm
+        ]);
+        // the group id x in s2, after the two user SGPRs
+        build_with(&words, (8, 0), (2 << 1) | (1 << 7)).expect("translates")
+    };
+    const ROUND: u32 = 0xBF87_FFFA;
+    const NOP: u32 = 0xBF80_0000;
+    // The poll's load is coherent with or without GLC; without the round
+    // (no poll) only the load past the cache is.
+    let coherent = |load, round| {
+        let shader = program(load, round);
+        (shader, lower::COHERENT_LOADS.get())
+    };
+    let (plain, n) = coherent(0xE030_0008, ROUND);
+    assert_eq!(n, 1, "a polled load is coherent as one past the cache");
+    assert_eq!(coherent(0xE030_4008, ROUND).1, 1);
+    assert_eq!(coherent(0xE030_0008, NOP).1, 0);
+    assert_eq!(coherent(0xE030_4008, NOP).1, 1);
+    let texel = [[0.0; 4]; 1];
+    let views = [View::Texture(1, 1, &texel), View::Texture(1, 1, &texel), View::RawUav(8)];
+    for (label, got) in run_groups(&plain, &views, [2, 1, 1]) {
+        assert_eq!(got[2..4], [11, 11], "{label}: both groups stored their flags");
+        let mut seen = 0;
+        for g in 0..2 {
+            let (rounds, read) = (got[4 + 2 * g], got[5 + 2 * g]);
+            match read {
+                // left at the loop limit: nothing stored
+                0 => assert_eq!(rounds, 0, "{label}: group {g}"),
+                11 => {
+                    assert!((1..4096).contains(&rounds), "{label}: group {g} took {rounds} rounds");
+                    seen += 1;
+                }
+                other => panic!("{label}: group {g} read {other}"),
+            }
+        }
+        assert!(seen > 0, "{label}: no group's poll saw the other's store");
+    }
+}
+
+/// The loop limit by the loop's kind, and the count of cut lanes. A poll
+/// (here of a flag no one sets) runs to the poll loops' limit
+/// (`VICTORY_POLL_LOOP_LIMIT`, 65,536 rounds), a loop decided by its count
+/// alone to the compute loops' 4,096, and a loop that stores and waits on
+/// what it reads to the poll loops' limit only with
+/// `VICTORY_POLL_LOOP_SCOPE=reads`. A lane cut leaves by the loop's way out:
+/// each program stores the rounds there were (at byte 0, after the loop or,
+/// for the one that stores, in it), and the cut lane counts itself once at
+/// its program's dword of the buffer of cut loops.
+#[test]
+fn a_poll_loop_has_its_own_limit_and_cut_lanes_are_counted() {
+    let program = |body: &[u32]| {
+        let mut words = TABLE.to_vec();
+        words.push(0xBE84_0380); // s_mov_b32 s4, 0
+        words.push(0x8104_8104); // s_add_i32 s4, s4, 1
+        words.extend_from_slice(body);
+        words.extend([
+            0x7E08_0204, // v_mov_b32 v4, s4
+            0xE070_0000, // buffer_store_dword v4, off, s[20:23], 0
+            0x8005_0400,
+            0xBF81_0000, // s_endpgm
+        ]);
+        let shader = build(&words, (8, 0)).expect("translates");
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        (shader, super::loop_cut_slot(&code) as usize)
+    };
+    const FLAG: [u32; 4] = [
+        0xE030_4008, // buffer_load_dword v3, off, s[20:23], 0 offset:8 glc
+        0x8005_0300,
+        0xBF8C_3F70, // s_waitcnt vmcnt(0)
+        0x7D84_0680, // v_cmp_eq_u32 vcc, 0, v3
+    ];
+    let poll = program(&[&FLAG[..], &[0xBF87_FFFA]].concat()); // s_cbranch_vccnz (back to the add)
+    let counted = program(&[
+        0xBF07_FF04, // s_cmp_lg_u32 s4, 0x7fffffff
+        0x7FFF_FFFF,
+        0xBF85_FFFC, // s_cbranch_scc1 (back to the add)
+    ]);
+    let stores = program(&[
+        &[
+            0x7E08_0204, // v_mov_b32 v4, s4
+            0xE070_0000, // buffer_store_dword v4, off, s[20:23], 0
+            0x8005_0400,
+        ][..],
+        &FLAG[..],
+        &[0xBF87_FFF7], // s_cbranch_vccnz (back to the add)
+    ]
+    .concat());
+    let polls = super::poll_loop_limit().unwrap_or(1 << 12);
+    let reads = if super::poll_loop_scope_reads() { polls } else { 1 << 12 };
+    let texel = [[0.0; 4]; 1];
+    let views = [View::Texture(1, 1, &texel), View::Texture(1, 1, &texel), View::RawUav(3)];
+    for ((shader, slot), limit) in [(poll, polls), (counted, 1 << 12), (stores, reads)] {
+        // (`VICTORY_LOOP_CUTS=0`: no count)
+        let counts = super::loop_cuts();
+        assert_eq!(shader.root_uavs.contains(&super::SLOT_LOOP_CUTS), counts, "the program counts its cut lanes");
+        for (label, got) in run_all(&shader, &views, [1, 1, 1]) {
+            let rounds = got[0][0];
+            assert!(rounds == limit || rounds + 1 == limit, "{label}: {rounds} rounds, the limit {limit}");
+            if counts {
+                let cuts = got.last().expect("the buffer of cut loops");
+                assert_eq!(cuts[slot], 1, "{label}: one lane cut");
+                assert_eq!(cuts.iter().map(|&n| u64::from(n)).sum::<u64>(), 1, "{label}");
+            }
         }
     }
 }

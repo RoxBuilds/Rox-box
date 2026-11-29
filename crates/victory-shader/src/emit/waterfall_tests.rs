@@ -98,6 +98,17 @@ fn build(words: &[u32], buffers: bool) -> HostShader {
 /// hardware GPU and on WARP (each skipped without a device) and returns,
 /// per one that ran, the UAV's 32 dwords.
 pub(super) fn run(shader: &HostShader, views: &[View]) -> Vec<(&'static str, Vec<u32>)> {
+    run_groups(shader, views, [1, 1, 1])
+}
+
+/// [`run`] of `groups` thread groups.
+pub(super) fn run_groups(shader: &HostShader, views: &[View], groups: [u32; 3]) -> Vec<(&'static str, Vec<u32>)> {
+    run_all(shader, views, groups).into_iter().map(|(label, mut words)| (label, words.swap_remove(0))).collect()
+}
+
+/// [`run_groups`], with every buffer the dispatch returns: the views' UAVs
+/// in heap order, then the buffer of cut loops if the program counts them.
+pub(super) fn run_all(shader: &HostShader, views: &[View], groups: [u32; 3]) -> Vec<(&'static str, Vec<Vec<u32>>)> {
     let samplers = [D3D12_SAMPLER_DESC {
         Filter: D3D12_FILTER_MIN_MAG_MIP_POINT,
         AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
@@ -140,11 +151,11 @@ pub(super) fn run(shader: &HostShader, views: &[View]) -> Vec<(&'static str, Vec
                     roots: vec![(0, Root::Constants(ud))],
                     views,
                     samplers: &samplers,
-                    groups: [1, 1, 1],
+                    groups,
                 },
             )
             .unwrap_or_else(|e| panic!("{label}: dispatch failed: {e}"));
-        out.push((label, words[0].clone()));
+        out.push((label, words));
     }
     out
 }

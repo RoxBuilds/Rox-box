@@ -17,9 +17,15 @@
 //! (one of its own, `VICTORY_PIPE_TABLE_ASIDE`; else the line's, at most 20 ms
 //! of it a second), the costliest first, never while recording:
 //! a backward branch is a loop (the translator caps every compute loop at its
-//! loop limit, 4,096 iterations by default); a loop whose body reads memory
-//! (loads or atomics) and stores none is shaped as a poll of memory. A guess
-//! by shape, not a proof that it waits for anything.
+//! loop limit, 4,096 iterations by default), told apart by
+//! [`victory_shader::loops`]: a poll of memory reads at an address the loop
+//! does not change and leaves on what it read, so its time is waiting for
+//! something else to change that memory; a gather reads memory at addresses
+//! that move with the loop (a filter over neighbours, a walk of a list) and
+//! stores none, so its time is the reads' own, slower the farther the memory
+//! (the card's memory moved to the PC's when over its budget). Before, every
+//! loop that read and stored nothing was called a poll: filter kernels were
+//! taken for waits.
 //!
 //! The title's own ray tracing ([`RayRole`]): each pipeline of the table that
 //! is the structure builder's says so (`structure builder`), and so does one
@@ -83,7 +89,9 @@ pub(crate) enum Loops {
     None,
     /// A loop (capped by the translator's loop limit).
     Loop,
-    /// A loop whose body reads memory and stores none: shaped as a poll.
+    /// A loop that reads memory at addresses it moves and stores none.
+    Reads,
+    /// A loop that waits on memory something else changes.
     Poll,
 }
 
@@ -93,6 +101,7 @@ impl Loops {
             Loops::Unknown => "loops not known (yet)",
             Loops::None => "no loop",
             Loops::Loop => "a loop",
+            Loops::Reads => "a loop that reads memory (a gather: it waits on no one)",
             Loops::Poll => "a loop shaped as a poll of memory",
         }
     }
@@ -109,6 +118,8 @@ struct Info {
     threads: u64,
     shader: Option<Arc<Shader>>,
     loops: OnceLock<Loops>,
+    /// Its compute program's dword in the buffer of cut loops ([`cuts`]).
+    cut_slot: OnceLock<Option<u32>>,
 }
 
 impl Info {
@@ -161,6 +172,7 @@ pub(super) fn pipe(key: usize, p: &HostPipeline) -> Pipe {
         threads: translated.and_then(|t| t.threads).map_or(0, |t| t.iter().map(|&n| u64::from(n)).product()),
         shader: stage.map(|s| s.shader.clone()),
         loops: OnceLock::new(),
+        cut_slot: OnceLock::new(),
     };
     let at = table.infos.len() as Pipe;
     table.infos.push(Arc::new(info));
@@ -255,6 +267,7 @@ fn figures(ranked: &[(Pipe, Sum)]) -> [u64; 4] {
 /// `measured_ns`: what the report takes ([`figures`]), kept for the steady
 /// state, and with `log` the table in the log.
 pub(super) fn second(frames: f64, measured_ns: u64, log: bool) -> [u64; 4] {
+    cuts::second();
     let sums = SECOND.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
     if sums.is_empty() {
         return [0; 4];
@@ -404,7 +417,7 @@ fn table_line(
         ranked.len().min(TOP),
         ranked.len()
     );
-    let (mut looped, mut polled, mut unknown) = (Sum::default(), Sum::default(), Sum::default());
+    let (mut looped, mut gathers, mut polled, mut unknown) = (Sum::default(), Sum::default(), Sum::default(), Sum::default());
     let [builder, walks] = roles.unwrap_or_else(|| role_sums(ranked));
     for (i, (pipe, sum)) in ranked.iter().enumerate() {
         let info = info(*pipe);
@@ -412,6 +425,10 @@ fn table_line(
         let loops = info.as_ref().map_or(Loops::Unknown, |i| i.loops(until));
         match loops {
             Loops::Loop => looped.add(sum),
+            Loops::Reads => {
+                looped.add(sum);
+                gathers.add(sum);
+            }
             Loops::Poll => {
                 looped.add(sum);
                 polled.add(sum);
@@ -450,11 +467,13 @@ fn table_line(
     ));
     text.push_str(&format!(
         " pipelines not told apart (past the budget's cut for them) {:.2} ms {:.1} dispatches; programs with a loop: \
-         {:.1} dispatches {:.2} ms, of them with a loop shaped as a poll of memory {:.1} dispatches {:.2} ms;          programs whose loops are not known (yet) {:.1} dispatches {:.2} ms",
+         {:.1} dispatches {:.2} ms, of them with a loop that reads memory (gathers) {:.1} dispatches {:.2} ms, with a loop shaped as a poll of memory {:.1} dispatches {:.2} ms;          programs whose loops are not known (yet) {:.1} dispatches {:.2} ms",
         ms(mixed.ns),
         per(mixed.direct + mixed.indirect),
         per(looped.direct + looped.indirect),
         ms(looped.ns),
+        per(gathers.direct + gathers.indirect),
+        ms(gathers.ns),
         per(polled.direct + polled.indirect),
         ms(polled.ns),
         per(unknown.direct + unknown.indirect),
@@ -482,6 +501,7 @@ pub(super) fn steady_line() {
         "{}",
         table_line("the steady state, the run's last two thirds of seconds", frames, measured, &ranked, &mixed, Some(roles), until)
     );
+    cuts::at_the_end();
 }
 
 /// The ray-tracing sums ([`role_sums`]) over the same seconds as [`steady`].
@@ -510,6 +530,129 @@ fn steady(seconds: &[Kept]) -> Option<(f64, u64, HashMap<Pipe, Sum>)> {
 }
 
 // ---------------------------------------------------------------------------
+// Loops cut at the translation's loop limit (`VICTORY_LOOP_CUTS`).
+
+/// The GPU address of the buffer of cut loops (`SLOT_LOOP_CUTS`), made at
+/// the first dispatch that binds it; `None` if it could not be made.
+pub(crate) fn loop_cuts_gpu() -> Option<u64> {
+    cuts::buffer().map(|b| b.gpu)
+}
+
+/// The buffer compute lanes cut at the loop limit count themselves in, by
+/// their program's dword (`victory_shader::emit::loop_cut_slot`): read and
+/// cleared once a second by the frame line, which says which pipelines' loops
+/// were cut. A group whose loop is cut returns without the stores after it,
+/// so its part of a pass stays unwritten: with no cut loops, none is.
+mod cuts {
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+
+    use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+
+    use victory_shader::emit::LOOP_CUTS;
+
+    pub(super) struct Buffer {
+        _buffer: ID3D12Resource,
+        words: *const AtomicU32,
+        pub(super) gpu: u64,
+    }
+    // SAFETY: the mapping lives as long as the buffer, which lives as long
+    // as the process; its words are only touched atomically.
+    unsafe impl Send for Buffer {}
+    // SAFETY: as above.
+    unsafe impl Sync for Buffer {}
+
+    pub(super) fn buffer() -> Option<&'static Buffer> {
+        static BUFFER: OnceLock<Option<Buffer>> = OnceLock::new();
+        BUFFER
+            .get_or_init(|| {
+                let host = crate::host::host()?;
+                let bytes = u64::from(LOOP_CUTS) * 4;
+                let (buffer, data) = host.shared_buffer(bytes)?;
+                crate::host::name(&buffer, || "compute loops cut at the loop limit".into());
+                // SAFETY: a fresh mapping of at least that many bytes.
+                unsafe { std::ptr::write_bytes(data, 0, bytes as usize) };
+                // SAFETY: a live buffer.
+                let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+                Some(Buffer { _buffer: buffer, words: data.cast::<AtomicU32>().cast_const(), gpu })
+            })
+            .as_ref()
+    }
+
+    /// Lanes cut since the start.
+    static ALL: AtomicU64 = AtomicU64::new(0);
+
+    /// The counts since the last look, by dword, each taken (cleared).
+    fn take() -> Vec<(u32, u32)> {
+        let Some(b) = buffer() else { return Vec::new() };
+        (1..LOOP_CUTS)
+            .filter_map(|i| {
+                // SAFETY: inside the mapping; the card adds atomically, and a
+                // count it adds meanwhile is taken at the next look.
+                let word = unsafe { &*b.words.add(i as usize) };
+                let n = if word.load(Ordering::Relaxed) == 0 { 0 } else { word.swap(0, Ordering::Relaxed) };
+                (n > 0).then_some((i, n))
+            })
+            .collect()
+    }
+
+    /// The pipelines whose programs count at dword `slot`.
+    fn named(slot: u32) -> Vec<String> {
+        let table = super::TABLE.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(table) = table.as_ref() else { return Vec::new() };
+        table
+            .infos
+            .iter()
+            .filter(|i| *i.cut_slot.get_or_init(|| slot_of(i)) == Some(slot))
+            .map(|i| i.name.clone())
+            .collect()
+    }
+
+    fn slot_of(info: &super::Info) -> Option<u32> {
+        let programs = info.shader.as_deref()?.programs()?;
+        let cs = programs.iter().find(|p| p.stage == victory_shader::HwStage::Cs)?;
+        Some(victory_shader::emit::loop_cut_slot(&cs.code))
+    }
+
+    /// The frame line's second: the lanes cut, by pipeline, when any were.
+    pub(super) fn second() {
+        let cut = take();
+        if cut.is_empty() {
+            return;
+        }
+        let lanes: u64 = cut.iter().map(|&(_, n)| u64::from(n)).sum();
+        let all = ALL.fetch_add(lanes, Ordering::Relaxed) + lanes;
+        tracing::info!("{}", line(&cut, lanes, all, named));
+    }
+
+    /// At the run's end: the lanes cut since the start, none included.
+    pub(super) fn at_the_end() {
+        let cut = take();
+        let lanes: u64 = cut.iter().map(|&(_, n)| u64::from(n)).sum();
+        let all = ALL.fetch_add(lanes, Ordering::Relaxed) + lanes;
+        let counted = if victory_shader::emit::loop_cuts() { "" } else { " (not counted: VICTORY_LOOP_CUTS=0)" };
+        tracing::info!("compute lanes that left their program at the loop limit (VICTORY_LOOP_CUTS), since the start: {all}{counted}");
+    }
+
+    /// The line of a second whose cut lanes were `cut` (by dword), `lanes` in
+    /// all, `all` since the start; `named` names a dword's pipelines.
+    pub(super) fn line(cut: &[(u32, u32)], lanes: u64, all: u64, named: impl Fn(u32) -> Vec<String>) -> String {
+        let mut by: Vec<&(u32, u32)> = cut.iter().collect();
+        by.sort_by_key(|&&(slot, n)| (std::cmp::Reverse(n), slot));
+        let mut text = format!(
+            "compute lanes that left their program at the loop limit (VICTORY_LOOP_CUTS; a group so cut stores nothing \
+             after the loop), a second: {lanes}, since the start {all}; by pipeline:"
+        );
+        for &&(slot, n) in by.iter().take(12) {
+            let names = named(slot);
+            let who = if names.is_empty() { format!("(program {slot})") } else { names.join(" or ") };
+            text.push_str(&format!(" {who} {n};"));
+        }
+        text
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Loops, from the console program's code.
 
 /// What `shader`'s compute program's loops are.
@@ -523,88 +666,42 @@ fn loops_of(shader: &Shader) -> Loops {
     let Ok(program) = victory_shader::ir::build(&cs.code, cs.wave64, cs.vgprs) else {
         return Loops::Unknown;
     };
-    let shapes: Vec<Shape> = program
-        .blocks
-        .iter()
-        .map(|b| {
-            let names = || b.insts.iter().map(|i| i.name());
-            Shape {
-                offset: b.offset,
-                next: b.exit.successors(),
-                reads: names().any(reads_memory),
-                stores: names().any(stores_memory),
-            }
-        })
-        .collect();
-    loops_in(&shapes)
+    loops_from(victory_shader::loops::kind(&program))
 }
 
-/// A block as [`loops_in`] looks at it.
-#[derive(Clone, Debug)]
-struct Shape {
-    /// Where its code begins.
-    offset: usize,
-    /// The blocks it goes on to.
-    next: Vec<usize>,
-    reads: bool,
-    stores: bool,
-}
-
-/// A vector memory read: a load of a buffer, of memory or of an image, or an
-/// atomic (it reads what it changes).
-fn reads_memory(name: &str) -> bool {
-    ["buffer_load", "global_load", "flat_load", "image_load"].iter().any(|p| name.starts_with(p)) || name.contains("_atomic")
-}
-
-fn stores_memory(name: &str) -> bool {
-    ["buffer_store", "global_store", "flat_store", "image_store"].iter().any(|p| name.starts_with(p))
-}
-
-/// The loops of `blocks`: a branch to a block whose code is not after the
-/// branching block's is a loop, its body the blocks whose code lies from the
-/// target's to the branching block's.
-fn loops_in(blocks: &[Shape]) -> Loops {
-    let mut out = Loops::None;
-    for b in blocks {
-        for &n in &b.next {
-            let Some(head) = blocks.get(n) else { continue };
-            if head.offset > b.offset {
-                continue;
-            }
-            let body = || blocks.iter().filter(|x| (head.offset..=b.offset).contains(&x.offset));
-            if body().any(|x| x.reads) && !body().any(|x| x.stores) {
-                return Loops::Poll;
-            }
-            out = Loops::Loop;
-        }
+fn loops_from(kind: victory_shader::loops::LoopKind) -> Loops {
+    use victory_shader::loops::LoopKind;
+    match kind {
+        LoopKind::None => Loops::None,
+        LoopKind::Loop => Loops::Loop,
+        LoopKind::Reads => Loops::Reads,
+        LoopKind::Poll => Loops::Poll,
     }
-    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn shape(offset: usize, next: &[usize], reads: bool, stores: bool) -> Shape {
-        Shape { offset, next: next.to_vec(), reads, stores }
+    /// The line of cut loops names each count's pipelines, the most first.
+    #[test]
+    fn the_line_of_cut_loops_names_their_pipelines() {
+        let named = |slot: u32| if slot == 7 { vec!["[compute a]".to_owned()] } else { Vec::new() };
+        let text = cuts::line(&[(9, 3), (7, 40)], 43, 50, named);
+        assert!(text.contains("a second: 43, since the start 50"), "{text}");
+        let (a, b) = (text.find("[compute a] 40").unwrap(), text.find("(program 9) 3").unwrap());
+        assert!(a < b, "{text}");
     }
 
-    /// A straight program has no loop; a backward branch is one; a loop that
-    /// reads and stores nothing is shaped as a poll, one that stores is not.
+    /// The table's words follow the shader crate's kinds one for one.
     #[test]
-    fn loops_are_told_by_their_branches() {
-        let straight = [shape(0, &[1], true, false), shape(8, &[2], false, true), shape(16, &[], false, false)];
-        assert_eq!(loops_in(&straight), Loops::None);
-        // 0 -> 1 -> (1 or 2): block 1 loops on itself and reads.
-        let poll = [shape(0, &[1], false, false), shape(8, &[1, 2], true, false), shape(16, &[], false, true)];
-        assert_eq!(loops_in(&poll), Loops::Poll);
-        let work = [shape(0, &[1], false, false), shape(8, &[2], true, false), shape(16, &[1, 3], false, true), shape(24, &[], false, false)];
-        assert_eq!(loops_in(&work), Loops::Loop);
-        // A loop with no memory read at all is a loop, not a poll.
-        let count = [shape(0, &[0, 1], false, false), shape(4, &[], true, false)];
-        assert_eq!(loops_in(&count), Loops::Loop);
-        assert!(reads_memory("buffer_load_dword") && reads_memory("global_atomic_add") && !reads_memory("s_load_dword"));
-        assert!(stores_memory("global_store_dword") && !stores_memory("ds_write_b32"));
+    fn loops_are_the_shader_crates_kinds() {
+        use victory_shader::loops::LoopKind;
+        assert_eq!(loops_from(LoopKind::None), Loops::None);
+        assert_eq!(loops_from(LoopKind::Loop), Loops::Loop);
+        assert_eq!(loops_from(LoopKind::Reads), Loops::Reads);
+        assert_eq!(loops_from(LoopKind::Poll), Loops::Poll);
+        assert_ne!(Loops::Reads.word(), Loops::Poll.word());
     }
 
     fn sum(ns: u64) -> Sum {
@@ -691,6 +788,7 @@ mod tests {
                 threads: 64,
                 shader: None,
                 loops: OnceLock::from(Loops::None),
+                cut_slot: OnceLock::new(),
             }));
             (table.infos.len() - 1) as Pipe
         };

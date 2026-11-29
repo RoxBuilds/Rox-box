@@ -1975,6 +1975,25 @@ impl State {
                 }
             }
             for &(slot, param) in &stage.root_uavs {
+                if slot == victory_shader::emit::SLOT_LOOP_CUTS {
+                    // Ours: where compute lanes cut at the loop limit count
+                    // themselves (`VICTORY_LOOP_CUTS`). Without the buffer
+                    // the dispatch is dropped: a cut lane would write
+                    // through an unset root view.
+                    let Some(gpu) = crate::host::gpu_split::loop_cuts_gpu() else {
+                        return false;
+                    };
+                    // SAFETY: an open list; the buffer lives as long as the
+                    // process.
+                    unsafe {
+                        if compute {
+                            l.SetComputeRootUnorderedAccessView(param, gpu);
+                        } else {
+                            l.SetGraphicsRootUnorderedAccessView(param, gpu);
+                        }
+                    }
+                    continue;
+                }
                 if slot == victory_shader::emit::SLOT_FAULTS {
                     // Ours: where shaders note the pages they found empty.
                     if let Some(m) = &memory {

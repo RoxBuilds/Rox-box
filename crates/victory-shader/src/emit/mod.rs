@@ -134,9 +134,9 @@ pub use sampler::StaticSampler;
 pub use lower::{host_settings, set_host_max_wave, set_host_rdna};
 pub use rect::rect_list_gs;
 pub use shader::{
-    MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
+    LOOP_CUTS, MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_LOOP_CUTS, SLOT_MEMORY, SLOT_STRIDES,
     SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_BVH_EMPTY, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
-    raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
+    loop_cut_slot, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
 };
 
 /// The loop limit without an override: 2^20.
@@ -326,6 +326,79 @@ pub fn group_sync() -> u8 {
         Some("1") => 1,
         _ => 2,
     })
+}
+
+/// Whether a raw buffer a poll loop waits on (`crate::loops`: it reads one
+/// address over and over and leaves on what it read) is globally coherent on
+/// the host even where the console's load does not go past the wave's cache
+/// (GLC), as loads past the cache always are (`VICTORY_POLL_COHERENT=0`: only
+/// those, as before). Exact: a coherent view reads what every group wrote
+/// that the console's would read, only never a stale copy, so a poll ends as
+/// soon as its value arrives. Part of the translation: the shader cache keys
+/// on it.
+pub fn poll_coherent() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_POLL_COHERENT").is_none_or(|v| v != "0"))
+}
+
+/// The iteration limit of a compute poll loop (`crate::loops::poll_heads`:
+/// it reads one address over and over, stores nothing and leaves on what it
+/// read, as a wait for another group's flag does; with
+/// `VICTORY_POLL_LOOP_SCOPE=reads`, [`poll_loop_scope_reads`], every loop
+/// whose way out is decided by what it reads from memory in the loop), where
+/// every other compute loop stops at 4,096 rounds. Such a loop stands while
+/// the group it waits for works, which takes longer than 4,096 rounds of
+/// reads when the card is busy; one cut there returns without the group's
+/// stores, and the group's part of the picture stays unwritten.
+/// `VICTORY_POLL_LOOP_LIMIT`: the rounds (decimal or `0x` hex, at least 1);
+/// unset: 65,536 (2^16, about 30 to 70 ms of reads past the cache a lane);
+/// `0`: the same 4,096 as other compute loops, as before. Bounded still: a
+/// flag that never comes (data the host has not got) would hang the card.
+/// Ignored where `VICTORY_SHADER_LOOP_LIMIT` names a limit for every loop.
+/// Part of the translation: the shader cache keys on it.
+pub fn poll_loop_limit() -> Option<u32> {
+    static LIMIT: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| parse_poll_loop_limit(std::env::var("VICTORY_POLL_LOOP_LIMIT").ok().as_deref()))
+}
+
+/// `VICTORY_POLL_LOOP_LIMIT`'s value ([`poll_loop_limit`]): `None` for `0`
+/// (as other loops). Pure, for testing.
+fn parse_poll_loop_limit(value: Option<&str>) -> Option<u32> {
+    const DEFAULT: u32 = 1 << 16;
+    let parsed = value.map(str::trim).map(|v| match v.strip_prefix("0x") {
+        Some(hex) => u32::from_str_radix(hex, 16).ok(),
+        None => v.parse().ok(),
+    });
+    match parsed {
+        None | Some(None) => Some(DEFAULT),
+        Some(Some(0)) => None,
+        Some(Some(n)) => Some(n),
+    }
+}
+
+/// Whether the poll loops' limit ([`poll_loop_limit`]) is given to every
+/// compute loop whose way out is decided by what the loop reads from memory
+/// (`crate::loops::waiting_heads`: a walk back over other groups' flags that
+/// moves on only once a flag is there, but also a walk of a list or a tree,
+/// over a thousand of a title's compute programs) and not to polls alone
+/// (`VICTORY_POLL_LOOP_SCOPE=reads`; unset or `polls`: polls alone). For a
+/// run where the log names cut loops (`VICTORY_LOOP_CUTS`) of programs that
+/// are no polls: a walk over data the host has not got runs that much longer
+/// before it is cut. Part of the translation: the shader cache keys on it.
+pub fn poll_loop_scope_reads() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_POLL_LOOP_SCOPE").is_ok_and(|v| v.trim() == "reads"))
+}
+
+/// Whether a compute lane that leaves its program at the loop limit counts
+/// itself in the host's buffer of cut loops ([`SLOT_LOOP_CUTS`]: one atomic
+/// add, only on the way out at the limit; the program gets that root view)
+/// so that the log says which pipelines' loops were cut, and a run shows that
+/// none were (`VICTORY_LOOP_CUTS=0`: no count, as before). Changes nothing a
+/// program computes. Part of the translation: the shader cache keys on it.
+pub fn loop_cuts() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LOOP_CUTS").is_none_or(|v| v != "0"))
 }
 
 /// Whether buffer atomics of the ray-tracing structure builder stand between
@@ -1765,6 +1838,16 @@ mod tests {
         assert_eq!(parse_shader_opt(Some("127")), all);
         assert_eq!(parse_shader_opt(Some("0xffffffff")), all);
         assert_eq!(parse_shader_opt(Some("on")), usual);
+    }
+
+    #[test]
+    fn the_poll_loop_limit_switch_parses_or_falls_back() {
+        use super::parse_poll_loop_limit;
+        assert_eq!(parse_poll_loop_limit(None), Some(1 << 16));
+        assert_eq!(parse_poll_loop_limit(Some("0")), None);
+        assert_eq!(parse_poll_loop_limit(Some(" 0x100000 ")), Some(1 << 20));
+        assert_eq!(parse_poll_loop_limit(Some("5000")), Some(5000));
+        assert_eq!(parse_poll_loop_limit(Some("many")), Some(1 << 16));
     }
 
     #[test]

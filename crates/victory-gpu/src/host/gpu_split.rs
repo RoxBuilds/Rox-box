@@ -51,6 +51,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize};
 use super::*;
 
 mod pipes;
+pub(crate) use pipes::loop_cuts_gpu;
 
 /// What a run of commands on the host queue is, in the order the report
 /// gives them.
@@ -996,7 +997,7 @@ pub(crate) fn line(frames: f64) {
          passes {:.1}, compares {:.1}, copy-backs {:.1}, uploads {:.1}, texture uploads {:.1}, other passes {:.1}; \
          unattributed {:.1}; {partly} of {frames:.0} frames partly measured, {ignored} runs out of order left out; per \
          frame {:.0} fills {:.2} MB, {:.0} hash passes {:.1} MB, {:.0} compares {:.1} MB, {:.1} MB copied back, {:.0} \
-         ranges {:.1} MB sent up, {:.1} MB of textures",
+         ranges {:.1} MB sent up, {:.1} MB of textures{}",
         ms(Kind::Draws),
         ms(Kind::Wave64),
         ms(Kind::Dispatches),
@@ -1019,7 +1020,26 @@ pub(crate) fn line(frames: f64) {
         per(Volume::UploadRanges),
         per(Volume::UploadedBytes) / 1e6,
         per(Volume::TextureBytes) / 1e6,
+        card_memory(super::budget::sample().card),
     );
+}
+
+/// The kinds line's word on the card's memory (`[budget, in use]` bytes, as
+/// the budget governor last saw it): every kind's time grows when the card is
+/// past its budget, as the system then keeps some of the card's memory in the
+/// PC's, which the card reads over the bus; the line says so beside the times.
+fn card_memory([budget, used]: [u64; 2]) -> String {
+    const MB: u64 = 1 << 20;
+    if budget == 0 {
+        return String::new();
+    }
+    let over = used.saturating_sub(budget) / MB;
+    let tail = if over > 0 {
+        format!(", {over} MB past it: the system keeps that much of the card's memory in the PC's, and the card's reads of it are slower")
+    } else {
+        String::new()
+    };
+    format!("; the card's memory {} MB in use of a budget of {} MB{tail}", used / MB, budget / MB)
 }
 
 /// Microseconds the thread that puts the log's table of pipelines together
@@ -1056,6 +1076,15 @@ impl HostList {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The kinds line says the card's memory, and how far past its budget.
+    #[test]
+    fn the_line_says_the_cards_memory() {
+        const MB: u64 = 1 << 20;
+        assert_eq!(card_memory([0, 0]), "");
+        assert_eq!(card_memory([7000 * MB, 6800 * MB]), "; the card's memory 6800 MB in use of a budget of 7000 MB");
+        assert!(card_memory([7000 * MB, 8700 * MB]).contains("8700 MB in use of a budget of 7000 MB, 1700 MB past it"));
+    }
 
     #[test]
     fn the_switch_is_on_by_default_and_takes_a_budget() {

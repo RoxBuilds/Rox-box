@@ -69,6 +69,26 @@ pub const MEMORY_PAGES: u32 = 1 << 21;
 pub const MEMORY_READ_ONLY: u32 = 1 << 31;
 /// Dwords of the [`SLOT_FAULTS`] buffer.
 pub const MEMORY_FAULTS: u32 = 4096;
+/// The root UAV `u<SLOT_LOOP_CUTS>` (a raw buffer of [`LOOP_CUTS`] dwords the
+/// host keeps, `super::loop_cuts`): a compute lane that leaves its program at
+/// the loop limit adds 1 at dword [`loop_cut_slot`] of its program's code,
+/// which the host reads once a second to say which pipelines' loops were cut
+/// short (a group whose loop is cut stores nothing after it).
+pub const SLOT_LOOP_CUTS: u8 = 251;
+/// Dwords of the [`SLOT_LOOP_CUTS`] buffer; dword 0 is not used.
+pub const LOOP_CUTS: u32 = 4096;
+
+/// The dword of the [`SLOT_LOOP_CUTS`] buffer a console program's cut lanes
+/// count at (1 to [`LOOP_CUTS`] - 1): from its code bytes, so that the host
+/// finds it from the same bytes. Two programs may share one (rarely).
+pub fn loop_cut_slot(code: &[u8]) -> u32 {
+    // FNV-1a
+    let mut h: u32 = 0x811c_9dc5;
+    for &b in code {
+        h = (h ^ u32::from(b)).wrapping_mul(0x0100_0193);
+    }
+    1 + h % (LOOP_CUTS - 1)
+}
 /// `RootType::Other` code of a user-data dword the host computes: the view
 /// heap slot of the memory copies' views ([`SLOT_MEMORY`]).
 pub const USER_MEMORY_BASE: u32 = 0x100;

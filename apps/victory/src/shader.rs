@@ -69,6 +69,10 @@ struct Totals {
     unnamed: BTreeMap<String, usize>,
     decode_errors: BTreeMap<&'static str, usize>,
     files_with_shaders: usize,
+    /// Compute programs by their loops (`victory_shader::loops`).
+    compute_loops: BTreeMap<victory_shader::loops::LoopKind, usize>,
+    /// Compute programs with a loop that may wait on memory.
+    waiting_loops: usize,
 }
 
 pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool) -> Result<()> {
@@ -113,6 +117,38 @@ pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool) -> Result<()> {
                         for n in &programs {
                             *t.native_stages.entry(n.stage).or_default() += 1;
                             list.push(format!("{:?} {} B", n.stage, n.code.len()));
+                            // What a compute program's loops do with memory: a poll
+                            // waits on memory something else changes.
+                            if n.stage == HwStage::Cs
+                                && let Ok(p) = victory_shader::ir::build(&n.code, n.wave64, n.vgprs)
+                            {
+                                let kind = victory_shader::loops::kind(&p);
+                                *t.compute_loops.entry(kind).or_default() += 1;
+                                // where a poll waits: the code offset and the read
+                                let waits: Vec<String> = if kind == victory_shader::loops::LoopKind::Poll {
+                                    victory_shader::loops::polled_reads(&p)
+                                        .iter()
+                                        .map(|&(b, i)| {
+                                            let inst = &p.blocks[b].insts[i];
+                                            format!("{:#x} {}", inst.machine.offset, inst.name())
+                                        })
+                                        .collect()
+                                } else {
+                                    Vec::new()
+                                };
+                                if waits.is_empty() {
+                                    list.push(format!("(loops: {})", loop_word(kind)));
+                                } else {
+                                    list.push(format!("(loops: {}, waiting at {})", loop_word(kind), waits.join(", ")));
+                                }
+                                // loops decided by what they read, which get the
+                                // poll loops' limit (`VICTORY_POLL_LOOP_LIMIT`)
+                                let waiting = victory_shader::loops::waiting_heads(&p).len();
+                                if waiting > 0 {
+                                    t.waiting_loops += 1;
+                                    list.push(format!("(loops that may wait on memory: {waiting})"));
+                                }
+                            }
                             if disasm {
                                 listing.push(format!("    {:?} stage I/O: {:?}", n.stage, n.io));
                                 listing.extend(n.layout.iter().map(|p| format!("    {p:?}")));
@@ -215,10 +251,28 @@ pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool) -> Result<()> {
             println!("  opcode not in table  {op} x{n}");
         }
     }
+    if !t.compute_loops.is_empty() {
+        println!("  compute programs by their loops");
+        for (kind, n) in &t.compute_loops {
+            println!("    {:<18} {n}", loop_word(*kind));
+        }
+        println!("    with a loop that may wait on memory {}", t.waiting_loops);
+    }
     if t.containers == 0 {
         println!("(none found: shaders may sit in compressed or encrypted archives)");
     }
     Ok(())
+}
+
+/// The words for a compute program's loops in `shader-info`'s lines.
+fn loop_word(kind: victory_shader::loops::LoopKind) -> &'static str {
+    use victory_shader::loops::LoopKind;
+    match kind {
+        LoopKind::None => "none",
+        LoopKind::Loop => "a loop",
+        LoopKind::Reads => "a gather",
+        LoopKind::Poll => "a poll",
+    }
 }
 
 fn format_instruction(i: &Instruction, wave64: bool) -> String {
