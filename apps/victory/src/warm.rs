@@ -60,7 +60,7 @@ pub fn run(
     }
     let began = Instant::now();
     victory_hle::known_pipelines::use_translations(dir.with_file_name("shaders"));
-    let fingerprint = known::fingerprint();
+    let fingerprint = build_fingerprint(&known::fingerprint(), &ExeIdentity::of(&std::env::current_exe()?)?);
     let done_file = dir.join("warm-done.txt");
     let bad_file = dir.join("warm-bad.txt");
     let keys = known::keys(&dir);
@@ -183,6 +183,18 @@ pub const STAMP: &str = "warm-stamp.txt";
 const STAMP_HEAD: u64 = 1 << 20;
 /// The build this is: the folder play.ps1 takes it from.
 pub const BUILD: &str = if cfg!(feature = "diagnostics") { "diag" } else { "release" };
+
+/// What the pipelines made here are made for: the translator and driver
+/// (`translation`, from [`known::fingerprint`]) and this build of
+/// `victory.exe` (`exe`). The driver's cache on disk keeps a pipeline for the
+/// program that made it: a pipeline made by an earlier build is made again by
+/// the title's run of this one, so a build whose translator did not change
+/// still warms again (one run had 1,300 pipelines still being made at its
+/// start, after a warm-up that had taken them for made).
+fn build_fingerprint(translation: &str, exe: &ExeIdentity) -> String {
+    let text = format!("{translation} {} {} {}", exe.size, exe.modified, exe.head_sha256);
+    sha256(text.as_bytes())[..8].iter().map(|b| format!("{b:02x}")).collect()
+}
 
 /// What names one build of `victory.exe` in the stamps (this one's and
 /// `victory play`'s): its size, its last write time (seconds since 1970, UTC)
@@ -577,6 +589,17 @@ fn make(dir: &Path, these: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Another build of the exe warms again, though the translator is the same.
+    #[test]
+    fn another_build_is_another_fingerprint() {
+        let a = ExeIdentity { size: 10, modified: 1, head_sha256: "aa".into() };
+        let b = ExeIdentity { modified: 2, ..a.clone() };
+        assert_ne!(build_fingerprint("t", &a), build_fingerprint("t", &b));
+        assert_ne!(build_fingerprint("t", &a), build_fingerprint("u", &a));
+        assert_eq!(build_fingerprint("t", &a), build_fingerprint("t", &a.clone()));
+        assert_eq!(build_fingerprint("t", &a).len(), 16);
+    }
 
     /// FIPS 180-4's examples, the empty message, and one of 1 MiB + 1 against
     /// a sum taken elsewhere (Python's hashlib).
