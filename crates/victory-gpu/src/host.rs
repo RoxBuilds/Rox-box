@@ -8126,6 +8126,8 @@ impl Host {
         // wait for the card and the copy-back have their own places on the
         // frame line (they were shown twice before).
         let mut settled = std::time::Duration::ZERO;
+        // Its parts, for the run report (in every build).
+        let mut prep = PreparingParts::begin(started);
         // One write-watch asking for everything the submission refreshes
         // (`VICTORY_ASK_ONCE`): per copy, the span of its refreshed ranges.
         if crate::watch::once() {
@@ -8149,6 +8151,7 @@ impl Host {
             crate::watch::ask_once(&ranges);
             #[cfg(feature = "diagnostics")]
             split.part(0);
+            prep.part(0, settled);
             stage.next("submit: title bytes under flights' writes");
             // Behind flights: the title wrote memory that a flight's shaders
             // may write too, and this submission refreshes it. The flights
@@ -8173,6 +8176,7 @@ impl Host {
         }
         #[cfg(feature = "diagnostics")]
         split.part(1);
+        prep.part(1, settled);
         // What flights in the air may write.
         let air = line().written.clone();
         stage.next("submit: refreshes ahead of writes");
@@ -8210,6 +8214,7 @@ impl Host {
         crate::watch::ask_once_end();
         #[cfg(feature = "diagnostics")]
         split.part(2);
+        prep.part(2, settled);
         stage.next("submit: snapshots");
         // The snapshots of the ranges shaders may write, if they were left
         // for now (`crate::shadow::wide_back`): the refreshes are done, the
@@ -8227,6 +8232,7 @@ impl Host {
         }
         #[cfg(feature = "diagnostics")]
         split.part(3);
+        prep.part(3, settled);
         stage.next("submit: copies in the card's memory");
         // Copies in the card's memory: what changed on their CPU side goes
         // up ahead of the lists, and a compare of what the shaders may
@@ -8278,6 +8284,7 @@ impl Host {
         }
         #[cfg(feature = "diagnostics")]
         split.part(4);
+        prep.part(4, settled);
         stage.next("submit: waiting for the heaps' records");
         let heaps_began = std::time::Instant::now();
         drop(heaps_synced);
@@ -8289,6 +8296,7 @@ impl Host {
         crate::descriptor::make_waiting();
         #[cfg(feature = "diagnostics")]
         split.part(15);
+        prep.part(5, settled);
         let prepared = std::time::Instant::now();
         stage.next("submit: sending");
         // When it runs on the card, for the timeline.
@@ -10491,6 +10499,46 @@ impl Split {
     }
 }
 
+/// Since the last frame-rate line, in every build: microseconds of the
+/// submitting thread's preparing by part, the settles inside each left out
+/// (as from the frame line's "preparing"): the write-watch asking for a
+/// submission; the title's bytes put in under flights' writes; the lists'
+/// steps (refreshes, copies and fills); the snapshots; what goes to copies in
+/// the card's memory; and the wait for the heaps' records. For the run
+/// report's `[frame_time.preparing]`: the frame line says "preparing" whole,
+/// and the parts' line only in diagnostics builds ([`SPLIT`]).
+static PREPARING_PARTS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+/// A preparing's place among [`PREPARING_PARTS`].
+struct PreparingParts {
+    at: std::time::Instant,
+    /// The settles' time so far when the last part ended.
+    settled: std::time::Duration,
+}
+
+impl PreparingParts {
+    fn begin(at: std::time::Instant) -> PreparingParts {
+        PreparingParts {
+            at,
+            settled: std::time::Duration::ZERO,
+        }
+    }
+
+    /// What came since the last part was part `i`; `settled`: the time the
+    /// preparing's settles took so far.
+    fn part(&mut self, i: usize, settled: std::time::Duration) {
+        let now = std::time::Instant::now();
+        let took = (now - self.at).saturating_sub(settled.saturating_sub(self.settled));
+        PREPARING_PARTS[i].fetch_add(took.as_micros() as u64, Ordering::Relaxed);
+        (self.at, self.settled) = (now, settled);
+    }
+}
+
+/// [`PREPARING_PARTS`], taken, for the run report.
+fn preparing_parts() {
+    crate::runreport::preparing_parts(PREPARING_PARTS.each_ref().map(|n| n.swap(0, Ordering::Relaxed)));
+}
+
 /// The split of the preparing, per frame, for the frame-rate line.
 #[cfg(feature = "diagnostics")]
 fn split_line(frames: f64) {
@@ -11845,6 +11893,7 @@ impl Meter {
         moved_line(frames);
         sweep_line(frames);
         crate::watch::kernel_line(frames);
+        preparing_parts();
         crate::queue::behind_line(frames);
         card_clock_line(frames, ms);
         gpu_split::line(frames);

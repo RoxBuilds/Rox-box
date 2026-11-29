@@ -213,6 +213,7 @@ what it holds and what it never does. Sections and keys, in order:
 | **`[frame_time.waits]`**, **`.steady`** | Per frame, ms the submitting thread waited for the card in settles of submissions sent ahead, by what settled them |
 | **`[frame_time.spared]`**, **`.steady`** | Per frame, work the unified-memory synchronisation switches spared (all 0 with them off; [below](#reading-the-spared-work)) |
 | **`[frame_time.moved]`**, **`.steady`** | Per frame, ms of work moved off the threads a frame waits for (all 0 with the switches off; [below](#reading-the-moved-work)) |
+| **`[frame_time.preparing]`**, **`.steady`** | Per frame, ms of the submitting thread's preparing (`preparing_ms`) by part ([below](#reading-the-preparing)) |
 | **`[gpu_time]`**, **`[gpu_time.steady]`** | Per frame, the card's own time on the host queue by kind of work (the title's draws and dispatches, each kind of bookkeeping of ours), what our work moved, and the memory the budget governor saw meanwhile; the steady state as `[frame_time.steady]`'s ([below](#reading-the-gpu-time)) |
 | **`[pipelines]`** | `created_by_title`; host pipelines `host_made_now` (compiled during the run) and `host_from_library`; `host_failed` |
 | **`[shaders]`** | Translations `translated_now`, `from_cache`, `failed` |
@@ -274,6 +275,8 @@ are left out (rather than written as zeros).
 | `heap_buffer_passes`, `heap_buffer_ms` | "heap buffers N passes N ms": passes over the view heap for shaders that pick views by index; with the buffer views' pass on a thread beside (the default) the ms are its texture side, which takes a share of the frame (`VICTORY_TEXTURE_STAGE_SHARE`); the line splits them | Many or slow passes: big heaps rescanned often, or many textures made and staged; a tenth of the frame is the share at work |
 | `send_memory_made_ms` | "their memory made new ... ms" in the line of bytes sent up: memory for submissions' sends made on the submitting thread because no spare one fitted, with its wait until it was resident (`VICTORY_SEND_KEEP_PEAK` keeps what submissions held lately) | The submitting thread makes and waits for new memory each frame: the spare memory is let go of and made again, or the PC is short of memory |
 | `write_watch_askings`, `write_watch_mib`, `write_watch_pages_found`, `write_watch_ms` | the line "write-watch askings per frame", which splits them: the submissions' own (one asking each, `VICTORY_ASK_ONCE`) and the others, and of each those that found nothing written | Questions to Windows of which title pages were written (all threads): many MiB with few pages found is time walking page tables; many pages found in many askings is time telling every processor to forget them |
+| `write_watch_own_askings`, `write_watch_own_ms` | the same line's "the submissions' own" | Of those, the askings a submission makes for everything it refreshes (`VICTORY_ASK_ONCE`), on the submitting thread and inside `preparing_ms`. Each costs some tens of microseconds whatever it asks about, besides 0.7 µs or so a MiB walked: many askings over few MiB each is time that joining them saves (`VICTORY_ASK_JOIN_MIB`) |
+| `write_watch_refused`, `write_watch_refused_ms` | the line "write-watch askings the kernel refused" | Askings of all threads the kernel turned down (a range that is not write-watched memory of one reservation), which are asked again by halves; in no other count. With `VICTORY_ASK_JOIN_MIB` on, a submission's own should be near none |
 
 `[frame_time.waits]` (and its `.steady`) splits the waiting in settles of
 submissions sent ahead (`VICTORY_LATE_WAIT` or the relay; all 0 when
@@ -445,6 +448,23 @@ the frame line's own lines. Every key is 0 while its switch is off.
 | `pipeline_table_aside_ms` | `VICTORY_PIPE_TABLE_ASIDE` | The log's table of compute pipelines (and the look at their programs' loops) put together on a thread of its own, not by the submitting thread right after a present |
 | `snapshots_beside_ms` | `VICTORY_SNAPSHOTS_BESIDE` | Time a submission's snapshots were being taken by the kept threads while the submitting thread planned the copies in the card's memory |
 | `snapshots_waited_ms` | `VICTORY_SNAPSHOTS_BESIDE` | What the submitting thread then still waited for them; `snapshots_beside_ms` less this is what came off `preparing_ms` |
+
+### Reading the preparing
+
+`[frame_time.preparing]` (and its `.steady`) splits `preparing_ms`, the
+submitting thread's time preparing submissions, into its parts, in ms per
+frame and in every build (the log's own line of these parts is in
+`diagnostics` builds only). The waits for the card in settles inside it are
+left out, as they are of `preparing_ms`; the parts add up to about it.
+
+| Key | What it is |
+|---|---|
+| `asking_the_write_watch_ms` | The one write-watch asking for everything the submission refreshes (`VICTORY_ASK_ONCE`), and gathering what to ask about. Read with `write_watch_own_askings` and `write_watch_own_ms` |
+| `title_bytes_under_flights_ms` | The title's bytes put in under the shader writes of submissions still in the air, and the asking made again after them |
+| `lists_steps_ms` | The lists' steps: refreshes of host copies, the title's copies and fills (`copies_up_ms` is in here), textures brought up to date, steps of ours |
+| `snapshots_ms` | Snapshots of what shaders may write, when not taken beside (`VICTORY_SNAPSHOTS_BESIDE`) |
+| `copies_in_card_memory_ms` | What goes to copies in the card's memory: their sends taken, the compare planned, the snapshots beside waited for |
+| `waiting_for_heaps_records_ms` | The wait at the end for the round of the heaps' records, and the slots that waited for a texture |
 
 ### Reading memory pressure and textures
 
@@ -661,6 +681,10 @@ write_watch_askings = 0.00
 write_watch_mib = 0.00
 write_watch_pages_found = 0.00
 write_watch_ms = 0.00
+write_watch_own_askings = 0.00
+write_watch_own_ms = 0.00
+write_watch_refused = 0.25
+write_watch_refused_ms = 0.00
 
 [frame_time.steady]
 from_s = 40.00
@@ -685,6 +709,10 @@ write_watch_askings = 0.00
 write_watch_mib = 0.00
 write_watch_pages_found = 0.00
 write_watch_ms = 0.00
+write_watch_own_askings = 0.00
+write_watch_own_ms = 0.00
+write_watch_refused = 0.00
+write_watch_refused_ms = 0.00
 
 [frame_time.waits]
 # ms per frame the waiting for the card in settles took, by what settled, whole run
@@ -736,6 +764,23 @@ objects_let_go_aside_ms = 3.00
 pipeline_table_aside_ms = 0.00
 snapshots_beside_ms = 0.00
 snapshots_waited_ms = 0.00
+
+[frame_time.preparing]
+# ms per frame of the submitting thread's preparing (preparing_ms), by part, settles left out, whole run
+asking_the_write_watch_ms = 1.50
+title_bytes_under_flights_ms = 0.00
+lists_steps_ms = 0.00
+snapshots_ms = 0.00
+copies_in_card_memory_ms = 0.00
+waiting_for_heaps_records_ms = 0.00
+
+[frame_time.preparing.steady]
+asking_the_write_watch_ms = 0.00
+title_bytes_under_flights_ms = 0.00
+lists_steps_ms = 0.00
+snapshots_ms = 0.00
+copies_in_card_memory_ms = 0.00
+waiting_for_heaps_records_ms = 0.00
 
 [gpu_time]
 # the card's own time on the host queue per frame by kind of work, ms (GPU timestamps around

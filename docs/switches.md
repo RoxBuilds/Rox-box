@@ -4,7 +4,7 @@ Every `VICTORY_*` environment variable the source reads. This file is generated 
 
 To add a switch, write it in the code (`switch::on`, `toggled!` or a value read), describe it in a comment directly above the read, and run `cargo xtask switches`. `cargo xtask switches --check` (and `cargo test`) fail when this file is stale. `scripts\play.ps1` clears every other `VICTORY_*` variable; see [ARCHITECTURE.md](../ARCHITECTURE.md#configuration-and-switches).
 
-527 switches: 9 paths, 22 in `victory`, 6 in `victory-core`, 1 in `victory-formats`, 400 in `victory-gpu`, 34 in `victory-hle`, 9 in `victory-loader`, 46 in `victory-shader`.
+528 switches: 9 paths, 22 in `victory`, 6 in `victory-core`, 1 in `victory-formats`, 401 in `victory-gpu`, 34 in `victory-hle`, 9 in `victory-loader`, 46 in `victory-shader`.
 
 How to read the tables:
 
@@ -92,6 +92,7 @@ Folders and files, also settable under `[paths]` in `victory.toml` (the environm
 | `VICTORY_AMBIENT_SPECULAR` | value |  | `VICTORY_AMBIENT_SPECULAR=<share>[,<sky>]`: reflections whose rays found nothing take `share` of the estimate along the reflected direction instead of the sky's light; `sky` (0 to 1, 0 if not given) of them stays the title's sky, made no brighter than the estimate. Unset or 0: the title's sky. Off by default (an approximation). Needs the profile's radiance role and binding (the light of a... | `crates/victory-gpu/src/ambient.rs` |
 | `VICTORY_AMBIENT_SPECULAR_ALPHA` | value |  | `VICTORY_AMBIENT_SPECULAR_ALPHA=1`: the stand-in for reflections follows the profile's `miss_alpha_layers` too. Off by default: the rays of that layer are of transparent surfaces (glass, foam on water), while the depth the stand-in reads is of the opaque surface behind them; on water that is the bottom, the reflected direction made of it is wrong and the estimate dark. Ported from... | `crates/victory-gpu/src/ambient.rs` |
 | `VICTORY_ASK_EARLY` | value |  | Whether a thread asks, between a submission's askings, about the memory they found written (`VICTORY_ASK_EARLY=<ms>` between its rounds; off unless given: measured, the submissions' own askings were none the cheaper for it). An asking's cost is the pages it finds written and resets, a microsecond or so each, and a title writes thousands a frame: the first submission that refreshes its big heap... | `crates/victory-gpu/src/watch.rs` |
+| `VICTORY_ASK_JOIN_MIB` | value |  | `VICTORY_ASK_JOIN_MIB=<MiB>`: the ranges of a submission's one asking that lie in one reservation of write-watched title memory are asked about in one call where they lie at most this far apart, and never together with ranges outside it (32 unless set; on by default; `0`: off, ranges within 8 MiB of each other in one call wherever they lie, as before). | `crates/victory-gpu/src/watch.rs` |
 | `VICTORY_ASK_ONCE` | value |  | On by default (measured a quarter faster with card buffers, the picture unchanged); `VICTORY_ASK_ONCE=0` asks per range, as before. | `crates/victory-gpu/src/watch.rs` |
 | `VICTORY_ASYNC_SUBMIT` | value |  | Diagnostics: the title's present is over. | `crates/victory-gpu/src/queue.rs`<br>`crates/victory-gpu/src/queue/behind.rs` |
 | `VICTORY_BACKGROUND_SCAN` | value |  |  | `crates/victory-gpu/src/cores.rs` |

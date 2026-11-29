@@ -972,6 +972,26 @@ pub enum Figure {
     WriteWatchKib,
     WriteWatchPages,
     WriteWatchUs,
+    /// Of those, the submissions' own (one asking each, `VICTORY_ASK_ONCE`):
+    /// askings and microseconds, on the submitting thread.
+    WriteWatchOwnAskings,
+    WriteWatchOwnUs,
+    /// Askings the kernel refused (all threads; a range that is not
+    /// write-watched memory of one reservation), and their microseconds.
+    WriteWatchRefused,
+    WriteWatchRefusedUs,
+    /// The submitting thread's preparing, microseconds, by part: the
+    /// write-watch asking for the submission, the title's bytes put in under
+    /// flights' writes, the lists' steps (the copies up among them), the
+    /// snapshots, what goes to copies in the card's memory, and the wait for
+    /// the heaps' records. Settles inside it are left out, as from
+    /// [`Figure::PreparingUs`].
+    PreparingAskingUs,
+    PreparingUnderFlightsUs,
+    PreparingStepsUs,
+    PreparingSnapshotsUs,
+    PreparingCardCopiesUs,
+    PreparingHeapsUs,
     /// Fed by [`present`]: frames between two presents, and the draws and
     /// dispatches left out in them.
     Intervals,
@@ -999,6 +1019,17 @@ const MOVED: [(Figure, &str); 4] = [
     (Figure::MovedTableUs, "pipeline_table_aside_ms"),
     (Figure::MovedSnapshotsUs, "snapshots_beside_ms"),
     (Figure::SnapshotsWaitedUs, "snapshots_waited_ms"),
+];
+
+/// The parts of the submitting thread's preparing, under our keys (ms per
+/// frame).
+const PREPARING: [(Figure, &str); 6] = [
+    (Figure::PreparingAskingUs, "asking_the_write_watch_ms"),
+    (Figure::PreparingUnderFlightsUs, "title_bytes_under_flights_ms"),
+    (Figure::PreparingStepsUs, "lists_steps_ms"),
+    (Figure::PreparingSnapshotsUs, "snapshots_ms"),
+    (Figure::PreparingCardCopiesUs, "copies_in_card_memory_ms"),
+    (Figure::PreparingHeapsUs, "waiting_for_heaps_records_ms"),
 ];
 
 /// The settles' causes as the frame line words them, under our keys.
@@ -3389,6 +3420,14 @@ fn run_sections(d: &mut Doc, s: &Snapshot) {
         Some(steady) => moved(d, &steady.figures),
         None => d.comment("none (see [frame_time.steady])"),
     }
+    d.table("frame_time.preparing");
+    d.comment("ms per frame of the submitting thread's preparing (preparing_ms), by part, settles left out, whole run");
+    preparing(d, &s.figures);
+    d.table("frame_time.preparing.steady");
+    match &s.steady {
+        Some(steady) => preparing(d, &steady.figures),
+        None => d.comment("none (see [frame_time.steady])"),
+    }
     gpu_time_sections(d, &s.gpu_time, s.steady.as_ref(), s.first_present_us.is_some());
 
     d.table("pipelines");
@@ -3613,6 +3652,18 @@ fn frame_time(d: &mut Doc, f: &[u64; FIGS]) {
     d.float("write_watch_mib", per(Figure::WriteWatchKib, 1024.0));
     d.float("write_watch_pages_found", per(Figure::WriteWatchPages, 1.0));
     d.float("write_watch_ms", per(Figure::WriteWatchUs, 1e3));
+    d.float("write_watch_own_askings", per(Figure::WriteWatchOwnAskings, 1.0));
+    d.float("write_watch_own_ms", per(Figure::WriteWatchOwnUs, 1e3));
+    d.float("write_watch_refused", per(Figure::WriteWatchRefused, 1.0));
+    d.float("write_watch_refused_ms", per(Figure::WriteWatchRefusedUs, 1e3));
+}
+
+/// The parts of the preparing of `f`, ms per frame.
+fn preparing(d: &mut Doc, f: &[u64; FIGS]) {
+    let frames = f[Figure::Frames as usize].max(1) as f64;
+    for (figure, key) in PREPARING {
+        d.float(key, f[figure as usize] as f64 / 1e3 / frames);
+    }
 }
 
 /// The work spared of `f`, per frame.
@@ -3958,6 +4009,8 @@ mod tests {
             (F::MovedBuryUs, 4_000_000),
             (F::MovedSnapshotsUs, 3_000_000),
             (F::SnapshotsWaitedUs, 500_000),
+            (F::PreparingAskingUs, 1_500_000),
+            (F::WriteWatchRefused, 250),
             (F::Intervals, 1_000),
             (F::LeftOut, 1_880),
         ]);
@@ -4265,6 +4318,10 @@ mod tests {
             "write_watch_mib",
             "write_watch_pages_found",
             "write_watch_ms",
+            "write_watch_own_askings",
+            "write_watch_own_ms",
+            "write_watch_refused",
+            "write_watch_refused_ms",
         ] {
             assert!(frame_time.get(key).is_some(), "no frame_time.{key}");
             assert!(frame_time["steady"].get(key).is_some(), "no frame_time.steady.{key}");
@@ -4282,6 +4339,12 @@ mod tests {
             assert!(frame_time["moved"].get(key).is_some(), "no frame_time.moved.{key}");
             assert!(frame_time["moved"]["steady"].get(key).is_some(), "no steady moved {key}");
         }
+        for (_, key) in PREPARING {
+            assert!(frame_time["preparing"].get(key).is_some(), "no frame_time.preparing.{key}");
+            assert!(frame_time["preparing"]["steady"].get(key).is_some(), "no steady preparing {key}");
+        }
+        assert_eq!(frame_time["preparing"]["asking_the_write_watch_ms"].as_float(), Some(1.5));
+        assert_eq!(frame_time["write_watch_refused"].as_float(), Some(0.25));
         assert_eq!(frame_time["moved"]["objects_let_go_aside_ms"].as_float(), Some(4.0));
         assert_eq!(frame_time["moved"]["snapshots_beside_ms"].as_float(), Some(3.0));
         assert_eq!(frame_time["moved"]["snapshots_waited_ms"].as_float(), Some(0.5));

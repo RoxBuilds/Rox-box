@@ -273,6 +273,7 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
             tally(11, started.elapsed().as_nanos() as u64);
         }
         if failed {
+            refused(started.elapsed().as_nanos() as u64);
             return None;
         }
         counted(last - first, count, started.elapsed().as_nanos() as u64);
@@ -330,18 +331,48 @@ fn counted(pages: usize, found: usize, ns: u64) {
     }
 }
 
-/// For the frame-rate line, and the run report: [`KERNEL`], per frame.
+/// Since the last frame line: the askings the kernel refused (a range that
+/// is not write-watched memory of one reservation, which [`ask_run`] then
+/// asks by halves), and their nanoseconds; a submission's one asking's
+/// ([`ask_once`]) first, then the others'. They are no answer, so
+/// [`KERNEL`] does not count them, and each costs about what an asking
+/// that found nothing does.
+static REFUSED: [[std::sync::atomic::AtomicU64; 2]; 2] =
+    [const { [const { std::sync::atomic::AtomicU64::new(0) }; 2] }; 2];
+
+/// [`REFUSED`]: an asking refused after `ns`.
+fn refused(ns: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let r = &REFUSED[usize::from(!ONCE_ASKING.get())];
+    r[0].fetch_add(1, Relaxed);
+    r[1].fetch_add(ns, Relaxed);
+}
+
+/// For the frame-rate line, and the run report: [`KERNEL`] and
+/// [`REFUSED`], per frame.
 pub(crate) fn kernel_line(frames: f64) {
     use std::sync::atomic::Ordering::Relaxed;
     let k = KERNEL.each_ref().map(|k| k.each_ref().map(|n| n.swap(0, Relaxed)));
+    let r = REFUSED.each_ref().map(|r| r.each_ref().map(|n| n.swap(0, Relaxed)));
     let all: [u64; 4] = std::array::from_fn(|i| k[0][i] + k[1][i]);
-    if all[0] == 0 {
+    if all[0] + r[0][0] + r[1][0] == 0 {
         return;
     }
-    crate::runreport::write_watch(all);
+    crate::runreport::write_watch(all, [k[0][0], k[0][3]], [r[0][0] + r[1][0], r[0][1] + r[1][1]]);
     let f = |n: u64| n as f64 / frames;
     let mib = |kib: u64| kib as f64 / 1024.0 / frames;
     let ms = |ns: u64| ns as f64 / 1e6 / frames;
+    tracing::info!(
+        "write-watch askings the kernel refused per frame (not write-watched memory of one reservation; asked again by halves): \
+         the submissions' own {:.1}, {:.2} ms; the others {:.1}, {:.2} ms; a submission's ranges asked about in one call over gaps \
+         of up to {} MiB in a reservation they are known to lie in (VICTORY_ASK_JOIN_MIB; 0: within 8 MiB of each other wherever \
+         they lie, as before)",
+        f(r[0][0]),
+        ms(r[0][1]),
+        f(r[1][0]),
+        ms(r[1][1]),
+        join_gap().map_or(0, |pages| (pages * PAGE) >> 20),
+    );
     tracing::info!(
         "write-watch askings per frame: the submissions' own {:.1} over {:.0} MiB finding {:.0} pages written, {:.2} ms          ({:.1} of them finding none, over {:.0} MiB, {:.2} ms); the others {:.1} over {:.0} MiB finding {:.0} pages, {:.2} ms          ({:.1} finding none, over {:.0} MiB, {:.2} ms)",
         f(k[0][0]),
@@ -369,6 +400,120 @@ const AHEAD_GAP: usize = (8 << 20) / PAGE;
 /// The most one asking covers (its answer needs 8 bytes per 4 KiB page).
 const AHEAD_MAX: usize = (1 << 30) / PAGE;
 
+/// The gap in pages over which the ranges of one submission that lie in one
+/// write-watched reservation known to us ([`WATCHED`]) are asked about
+/// together; `None`: as before, ranges within [`AHEAD_GAP`] of each other,
+/// wherever they lie.
+///
+/// Run 16's askings, read from its log: some 330 a frame of the
+/// submissions' own took 19 ms, 6.3 GB asked about. A test of the kernel on
+/// the same PC, with nothing else asking, took about a microsecond a call
+/// and 0.7 microseconds a MiB walked; in the run the askings that found
+/// nothing took some 32 microseconds a call more than their walk, waiting
+/// on what else the process does to its memory meanwhile. So a call more
+/// costs what walking some 45 MiB costs. And ranges joined over the gap
+/// that lie in two reservations (titles make theirs one after the other)
+/// were refused by the kernel, and asked again by halves: calls that are
+/// in no count but [`REFUSED`]'s.
+///
+/// Asked together or apart, the pages of a range are asked about with the
+/// range held ([`Asking`]), and every page the kernel names, in a gap too,
+/// goes into the journal under the asking's number: nothing the title wrote
+/// is missed, wherever the calls begin and end.
+fn join_gap() -> Option<usize> {
+    static GAP: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *GAP.get_or_init(|| {
+        // `VICTORY_ASK_JOIN_MIB=<MiB>`: the ranges of a submission's one
+        // asking that lie in one reservation of write-watched title memory
+        // are asked about in one call where they lie at most this far apart,
+        // and never together with ranges outside it (32 unless set; on by
+        // default; `0`: off, ranges within 8 MiB of each other in one call
+        // wherever they lie, as before).
+        let mib = std::env::var("VICTORY_ASK_JOIN_MIB").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(32);
+        (mib > 0).then(|| (mib << 20).div_ceil(PAGE))
+    })
+}
+
+/// Write-watched reservations of title memory: by the first of their
+/// [`PAGE`]s, the page past their last whole one. Told as they are made
+/// ([`title_memory_watched`]) and forgotten as they go
+/// ([`title_memory_freed`]). One that is not known, or known after it went,
+/// only costs an asking the kernel refuses, which is asked again by halves,
+/// as before.
+static WATCHED: RwLock<BTreeMap<usize, usize>> = RwLock::new(BTreeMap::new());
+
+/// `watched` holds the reservation of pages `[first, last)` from now on, and
+/// none it overlaps.
+fn note_reservation(watched: &mut BTreeMap<usize, usize>, first: usize, last: usize) {
+    if first >= last {
+        return;
+    }
+    let overlapping: Vec<usize> =
+        watched.range(..last).rev().take_while(|&(_, &end)| end > first).map(|(&start, _)| start).collect();
+    for start in overlapping {
+        watched.remove(&start);
+    }
+    watched.insert(first, last);
+}
+
+/// `watched` holds no reservation with page `page` in it from now on.
+fn forget_reservation(watched: &mut BTreeMap<usize, usize>, page: usize) {
+    if let Some((&start, _)) = watched.range(..=page).next_back().filter(|&(_, &end)| end > page) {
+        watched.remove(&start);
+    }
+}
+
+/// The first page of the reservation in `watched` that pages `[first,
+/// last)` lie in, all of them.
+fn reservation_of(watched: &BTreeMap<usize, usize>, first: usize, last: usize) -> Option<usize> {
+    watched.range(..=first).next_back().filter(|&(_, &end)| last <= end).map(|(&start, _)| start)
+}
+
+/// How a submission's `pieces` (page ranges, in order of their first page)
+/// are asked about: runs of them, by index, one call each ([`ask_run`]).
+/// Pieces that lie in one known reservation (`within`: its first page)
+/// are joined over gaps of up to `gap` pages, and never with others; the
+/// rest as before, over gaps of up to [`AHEAD_GAP`]. No run is longer than
+/// [`AHEAD_MAX`]. Every piece is in exactly one run, in order.
+fn join_runs(
+    pieces: &[(usize, usize)],
+    within: impl Fn(usize, usize) -> Option<usize>,
+    gap: usize,
+) -> Vec<std::ops::Range<usize>> {
+    let place: Vec<Option<usize>> = pieces.iter().map(|&(first, last)| within(first, last)).collect();
+    let mut runs = Vec::new();
+    let mut i = 0;
+    while i < pieces.len() {
+        let (first, mut last) = pieces[i];
+        let gap = if place[i].is_some() { gap } else { AHEAD_GAP };
+        let mut k = i + 1;
+        while k < pieces.len()
+            && place[k] == place[i]
+            && pieces[k].0 <= last + gap
+            && last.max(pieces[k].1) - first <= AHEAD_MAX
+        {
+            last = last.max(pieces[k].1);
+            k += 1;
+        }
+        runs.push(i..k);
+        i = k;
+    }
+    runs
+}
+
+/// The runtime reserved `[at, at + len)` of title memory with write
+/// watching: a submission's askings about ranges in it may be one call
+/// ([`join_gap`]).
+pub fn title_memory_watched(at: usize, len: usize) {
+    let (first, last) = (at.div_ceil(PAGE), at.saturating_add(len) / PAGE);
+    note_reservation(&mut WATCHED.write().unwrap_or_else(|e| e.into_inner()), first, last);
+}
+
+/// The write-watched reservation at `at` ([`title_memory_watched`]) goes.
+pub fn title_memory_unwatched(at: usize) {
+    forget_reservation(&mut WATCHED.write().unwrap_or_else(|e| e.into_inner()), at / PAGE);
+}
+
 /// Asks the kernel about many ranges `(start, end)` at once, before the
 /// [`writes`] of each: ranges close together are one asking, and `writes`
 /// then answers from the journal until [`ask_ahead_done`]. A scene's
@@ -395,20 +540,15 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     }
     let _all = Asking::hold_all();
     let (mut asked, mut written) = (Vec::new(), Vec::new());
-    let mut i = 0;
-    while i < pieces.len() {
-        let first = pieces[i].0;
-        let mut last = pieces[i].1;
-        let mut k = i + 1;
-        while k < pieces.len()
-            && pieces[k].0 <= last + AHEAD_GAP
-            && last.max(pieces[k].1) - first <= AHEAD_MAX
-        {
-            last = last.max(pieces[k].1);
-            k += 1;
+    let runs = match join_gap() {
+        Some(gap) => {
+            let watched = WATCHED.read().unwrap_or_else(|e| e.into_inner());
+            join_runs(&pieces, |first, last| reservation_of(&watched, first, last), gap)
         }
-        ask_run(&pieces[i..k], &mut asked, &mut written);
-        i = k;
+        None => join_runs(&pieces, |_, _| None, 0),
+    };
+    for run in runs {
+        ask_run(&pieces[run], &mut asked, &mut written);
     }
     note_hot(&written);
     let mut j = journal_mut();
@@ -2578,6 +2718,11 @@ pub fn title_memory_freed(at: usize, len: usize) {
     // Write-combined regions there are no longer the title's ask
     // (`VICTORY_WC_NO_BACK`).
     crate::shadow::write_combined_freed(at, len);
+    // A release (no length) ends the reservation; one decommitted whole is
+    // forgotten too, which only costs joined askings there.
+    if len == 0 {
+        title_memory_unwatched(at);
+    }
     let mut g = guards();
     let first = at / BLOCK;
     let noted = [g.protected.range(first..).next(), g.absent.range(first..).next(), g.foreign.range(first..).next().copied()];
@@ -2966,6 +3111,137 @@ mod parts_tests {
         // A page never written before: what was not named was never written.
         assert_eq!(j.note(9, 0b100, 9), 0);
         assert_eq!(j.parts_since(9, 5), 0b100);
+    }
+}
+
+#[cfg(test)]
+mod join_tests {
+    use super::*;
+
+    /// Reservations by first page: `[0, 100)`, `[100, 400)`, `[1000, 5000)`.
+    fn watched() -> BTreeMap<usize, usize> {
+        let mut w = BTreeMap::new();
+        for (first, last) in [(0, 100), (100, 400), (1000, 5000)] {
+            note_reservation(&mut w, first, last);
+        }
+        w
+    }
+
+    #[test]
+    fn a_range_lies_in_a_reservation_only_whole() {
+        let w = watched();
+        assert_eq!(reservation_of(&w, 0, 100), Some(0));
+        assert_eq!(reservation_of(&w, 99, 100), Some(0));
+        assert_eq!(reservation_of(&w, 100, 101), Some(100));
+        // Across two that touch, past the end, or before any: none.
+        assert_eq!(reservation_of(&w, 99, 101), None);
+        assert_eq!(reservation_of(&w, 399, 401), None);
+        assert_eq!(reservation_of(&w, 500, 501), None);
+        assert_eq!(reservation_of(&BTreeMap::new(), 5, 6), None);
+    }
+
+    #[test]
+    fn a_new_reservation_replaces_those_it_overlaps_and_a_release_forgets_one() {
+        let mut w = watched();
+        note_reservation(&mut w, 50, 150);
+        assert_eq!(w.iter().map(|(&a, &b)| (a, b)).collect::<Vec<_>>(), [(50, 150), (1000, 5000)]);
+        forget_reservation(&mut w, 4999);
+        forget_reservation(&mut w, 600);
+        assert_eq!(w.iter().map(|(&a, &b)| (a, b)).collect::<Vec<_>>(), [(50, 150)]);
+        // Nothing whole: nothing noted.
+        note_reservation(&mut w, 7, 7);
+        assert_eq!(w.len(), 1);
+    }
+
+    #[test]
+    fn ranges_join_within_their_reservation_and_never_across() {
+        let w = watched();
+        let within = |first, last| reservation_of(&w, first, last);
+        let gap = 512; // 32 MiB of pages
+        // Two in the first reservation far apart, one in the next right
+        // beside them, two in the third 200 pages apart, one nowhere.
+        let pieces = [(0, 1), (90, 99), (100, 102), (1000, 1001), (1200, 1210), (6000, 6001)];
+        let runs = join_runs(&pieces, within, gap);
+        assert_eq!(runs, [0..2, 2..3, 3..5, 5..6]);
+        // As before without the reservations: within 128 pages (8 MiB) of
+        // each other, wherever they lie.
+        let before = join_runs(&pieces, |_, _| None, gap);
+        assert_eq!(before, [0..3, 3..4, 4..5, 5..6]);
+        // A gap past the one given: apart.
+        assert_eq!(join_runs(&pieces[3..5], within, 100), [0..1, 1..2]);
+    }
+
+    #[test]
+    fn every_piece_is_in_one_run_in_order_and_no_run_is_too_long() {
+        let mut w = BTreeMap::new();
+        note_reservation(&mut w, 0, 1 << 20);
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for _ in 0..200 {
+            let mut pieces: Vec<(usize, usize)> = (0..1 + next() % 40)
+                .map(|_| {
+                    let first = (next() % (1 << 20)) as usize;
+                    (first, (first + 1 + (next() % 3000) as usize).min(1 << 20))
+                })
+                .collect();
+            pieces.sort_unstable();
+            let gap = (next() % 4096) as usize;
+            let runs = join_runs(&pieces, |first, last| reservation_of(&w, first, last), gap);
+            assert_eq!(runs.first().map(|r| r.start), Some(0));
+            assert_eq!(runs.last().map(|r| r.end), Some(pieces.len()));
+            for (a, b) in runs.iter().zip(runs.iter().skip(1)) {
+                assert_eq!(a.end, b.start);
+            }
+            for run in &runs {
+                assert!(!run.is_empty());
+                let first = pieces[run.start].0;
+                let last = pieces[run.clone()].iter().map(|p| p.1).max().unwrap();
+                assert!(run.len() == 1 || last - first <= AHEAD_MAX, "{run:?}");
+            }
+        }
+    }
+
+    /// Ranges of one reservation far apart are one asking, and what the
+    /// title wrote between them is in the journal under its number.
+    #[test]
+    fn a_joined_asking_notes_what_was_written_in_its_gaps() {
+        let _views = crate::test_views_lock();
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+        if join_gap().is_none_or(|gap| gap < 250) {
+            return;
+        }
+        const PAGES: usize = 256;
+        // SAFETY: a fresh write-watched allocation, freed at the end.
+        let p = unsafe {
+            VirtualAlloc(std::ptr::null(), PAGES * PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
+        } as usize;
+        assert_ne!(p, 0);
+        title_memory_watched(p, PAGES * PAGE);
+        // Whatever was asked of it before.
+        let (before, _) = writes(p, p + PAGES * PAGE, false).expect("watched");
+        // SAFETY: committed pages of ours.
+        unsafe {
+            ((p + 100 * PAGE) as *mut u8).write_volatile(1);
+            ((p + 250 * PAGE) as *mut u8).write_volatile(1);
+        }
+        // Over 8 MiB apart: each asked alone before (and the page between
+        // them not at all), one asking now.
+        let ranges = [(p, p + PAGE), (p + 250 * PAGE, p + 251 * PAGE)];
+        ask_once(&ranges);
+        ask_once_end();
+        let [between, end] = [100, 250].map(|page| journal().written.get(&(p / PAGE + page)).copied());
+        assert!(between.is_some_and(|at| at > before), "{between:?} is not after {before}");
+        assert_eq!(between, end);
+        title_memory_freed(p, 0);
+        assert_eq!(reservation_of(&WATCHED.read().unwrap(), p / PAGE, p / PAGE + 1), None);
+        // SAFETY: our allocation.
+        unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
     }
 }
 

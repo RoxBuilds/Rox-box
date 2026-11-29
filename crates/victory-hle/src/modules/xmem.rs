@@ -337,6 +337,11 @@ pub extern "system" fn XMemVirtualAlloc(
     if !at.is_null() && !placeholder {
         victory_gpu::title_memory_allocated(at as usize, size);
     }
+    // A reservation of its own with write watching: the GPU side may ask
+    // the kernel about ranges in it in one call.
+    if !at.is_null() && constrained && kind & MEM_WRITE_WATCH != 0 {
+        victory_gpu::title_memory_watched(at as usize, size);
+    }
     // Write-combined (the console's 0x400): memory the title's CPU writes and
     // does not read back (`VICTORY_WC_NO_BACK` in `victory_gpu`).
     if !at.is_null() && asked & WRITE_COMBINED != 0 {
@@ -535,6 +540,9 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
     // whole reservation, or a header-prefixed block.
     unsafe {
         if attributes & ALLOC_32BIT != 0 {
+            // (A reservation `XMemVirtualAlloc` made: the GPU side's note of
+            // it as write-watched goes with it.)
+            victory_gpu::title_memory_unwatched(address as usize);
             let pages = freed_pages(address as usize, 0, MEM_RELEASE);
             if VirtualFree(address, 0, MEM_RELEASE) != 0 {
                 freed(pages);

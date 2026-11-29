@@ -304,15 +304,35 @@ pub(crate) fn send_memory_made(us: u64) {
 }
 
 /// The write watch's kernel askings since the frame line's last second
-/// (`watch::kernel_line`; not per frame): askings, KiB asked about, pages
-/// found written, nanoseconds. shortcut: the run's last part of a second
-/// ([`last_meters`]) is left out.
-pub(crate) fn write_watch(all: [u64; 4]) {
+/// (`watch::kernel_line`; not per frame): of all threads, askings, KiB
+/// asked about, pages found written, nanoseconds; of them the submissions'
+/// own (`watch::ask_once`), askings and nanoseconds; and the askings the
+/// kernel refused (all threads), with their nanoseconds. shortcut: the run's
+/// last part of a second ([`last_meters`]) is left out.
+pub(crate) fn write_watch(all: [u64; 4], own: [u64; 2], refused: [u64; 2]) {
     report::figures(&[
         (Figure::WriteWatchAskings, all[0]),
         (Figure::WriteWatchKib, all[1]),
         (Figure::WriteWatchPages, all[2]),
         (Figure::WriteWatchUs, all[3] / 1000),
+        (Figure::WriteWatchOwnAskings, own[0]),
+        (Figure::WriteWatchOwnUs, own[1] / 1000),
+        (Figure::WriteWatchRefused, refused[0]),
+        (Figure::WriteWatchRefusedUs, refused[1] / 1000),
+    ]);
+}
+
+/// The parts of the submitting thread's preparing since the frame line's last
+/// second (`host::preparing_parts`; not per frame), microseconds, in the order
+/// of [`Figure::PreparingAskingUs`] and those after it.
+pub(crate) fn preparing_parts(us: [u64; 6]) {
+    report::figures(&[
+        (Figure::PreparingAskingUs, us[0]),
+        (Figure::PreparingUnderFlightsUs, us[1]),
+        (Figure::PreparingStepsUs, us[2]),
+        (Figure::PreparingSnapshotsUs, us[3]),
+        (Figure::PreparingCardCopiesUs, us[4]),
+        (Figure::PreparingHeapsUs, us[5]),
     ]);
 }
 
