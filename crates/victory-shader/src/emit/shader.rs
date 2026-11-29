@@ -75,8 +75,11 @@ pub const MEMORY_FAULTS: u32 = 4096;
 /// which the host reads once a second to say which pipelines' loops were cut
 /// short (a group whose loop is cut stores nothing after it).
 pub const SLOT_LOOP_CUTS: u8 = 251;
-/// Dwords of the [`SLOT_LOOP_CUTS`] buffer; dword 0 is not used.
+/// Dwords of the [`SLOT_LOOP_CUTS`] buffer; dword 0 is [`BAIL_WORD`].
 pub const LOOP_CUTS: u32 = 4096;
+/// The dword of the [`SLOT_LOOP_CUTS`] buffer no program counts at: the
+/// host's bail word (`super::card_bail`), not 0 while the card is stuck.
+pub const BAIL_WORD: u32 = 0;
 
 /// The dword of the [`SLOT_LOOP_CUTS`] buffer a console program's cut lanes
 /// count at (1 to [`LOOP_CUTS`] - 1): from its code bytes, so that the host
@@ -447,7 +450,11 @@ impl Shader {
             217,
             &[bind, r, f],
         );
-        let h = self.annotate(block, h, 11 | 0x1000, 0);
+        // The buffer of cut loops is read for its bail word while the host may
+        // be writing it (`super::card_bail`): globally coherent, as a poll's
+        // load, so that a group sees the word set and not a cached 0.
+        let coherent = if slot == SLOT_LOOP_CUTS && super::card_bail() { 0x4000 } else { 0 };
+        let h = self.annotate(block, h, 11 | 0x1000 | coherent, 0);
         self.flags |= flags::RAW_BUFFERS;
         self.root_uavs.push((slot, h));
         h

@@ -51,7 +51,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize};
 use super::*;
 
 mod pipes;
-pub(crate) use pipes::loop_cuts_gpu;
+pub(crate) use pipes::{card_bail, loop_cuts_gpu};
 
 /// What a run of commands on the host queue is, in the order the report
 /// gives them.

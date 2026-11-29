@@ -134,7 +134,7 @@ pub use sampler::StaticSampler;
 pub use lower::{host_settings, set_host_max_wave, set_host_rdna};
 pub use rect::rect_list_gs;
 pub use shader::{
-    LOOP_CUTS, MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_LOOP_CUTS, SLOT_MEMORY, SLOT_STRIDES,
+    BAIL_WORD, LOOP_CUTS, MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_LOOP_CUTS, SLOT_MEMORY, SLOT_STRIDES,
     SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_BVH_EMPTY, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
     loop_cut_slot, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
 };
@@ -399,6 +399,33 @@ pub fn poll_loop_scope_reads() -> bool {
 pub fn loop_cuts() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_LOOP_CUTS").is_none_or(|v| v != "0"))
+}
+
+/// The rounds every compute loop stops at while the host has raised the bail
+/// word ([`BAIL_WORD`]): enough for a loop that meets its way out at once, far
+/// too few for a poll of a flag that never comes.
+pub const BAIL_ROUNDS: u32 = 64;
+
+/// Whether a compute program that counts its cut loops ([`loop_cuts`]) reads
+/// the host's bail word ([`BAIL_WORD`] of the [`SLOT_LOOP_CUTS`] buffer) once
+/// as it starts, and if it is set holds every loop to [`BAIL_ROUNDS`] rounds
+/// instead of its limit. The host sets it when the card has run nothing for
+/// seconds (`VICTORY_CARD_BAIL_MS`) and clears it when the card has caught
+/// up. Loops are only ever bounded, never endless, but a burst of polls of
+/// flags that never come (a group cut at its limit stores no flag, so the next
+/// group's poll runs to its limit too, 65,536 rounds of reads each) kept the
+/// card busy for tens of seconds and no frame was presented: the card kept
+/// running (it can be paused between instructions, so Windows never reset it)
+/// and the title's own watchdog ended the run. With the word set, the groups
+/// that start after it leave their loops at once: the work queued drains in
+/// moments, with those groups' part of the picture wrong for a frame or two.
+/// One read a thread, of one dword (`VICTORY_CARD_BAIL=0`: none, as before).
+/// Part of the translation: the shader cache keys on it.
+pub fn card_bail() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    // `VICTORY_CARD_BAIL`: compute programs read the host's bail word as they start and hold their loops to a few
+    // rounds while it is set (on unless `0`; `0`: no read, every loop to its own limit, as before).
+    *ON.get_or_init(|| loop_cuts() && std::env::var_os("VICTORY_CARD_BAIL").is_none_or(|v| v != "0"))
 }
 
 /// Whether buffer atomics of the ray-tracing structure builder stand between

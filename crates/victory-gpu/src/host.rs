@@ -1544,6 +1544,10 @@ fn card_clock_watch(clock: &'static CardClock) {
         return;
     };
     let mut seen = 0;
+    // With the bail word (`bail`), the wait is in slices, and after each the
+    // card is looked at: a fence that stands with signals outstanding raises
+    // the word, one that has caught up clears it.
+    let mut watch = bail::after().map(|after| bail::Watch::new(after, std::time::Instant::now()));
     loop {
         let target = {
             let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1555,7 +1559,23 @@ fn card_clock_watch(clock: &'static CardClock) {
         // SAFETY: the clock's fence and this thread's event.
         unsafe {
             if clock.fence.SetEventOnCompletion(target, event).is_ok() {
-                WaitForSingleObject(event, INFINITE);
+                match watch.as_mut() {
+                    None => {
+                        WaitForSingleObject(event, INFINITE);
+                    }
+                    Some(watch) => loop {
+                        let reached = WaitForSingleObject(event, 250) == windows::Win32::Foundation::WAIT_OBJECT_0;
+                        let completed = clock.fence.GetCompletedValue();
+                        let newest = clock.state.lock().unwrap_or_else(|e| e.into_inner()).0;
+                        if let Some(change) = watch.look(std::time::Instant::now(), completed, newest) {
+                            bail::tell(change, completed, newest);
+                        }
+                        // (On the event only: one left set would end the next wait early.)
+                        if reached {
+                            break;
+                        }
+                    },
+                }
             }
         }
         seen = target;
@@ -5714,6 +5734,7 @@ fn late_line(frames: f64) {
 
 pub(crate) mod aside;
 pub(crate) mod awake;
+mod bail;
 #[cfg(test)]
 mod card_cost;
 mod card_join;

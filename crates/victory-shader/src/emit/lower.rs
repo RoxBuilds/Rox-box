@@ -465,6 +465,9 @@ struct Lower<'a> {
     waiting: HashSet<usize>,
     /// The count and the limit [`Lower::count_iteration`] made last.
     last_count: Option<(V, V)>,
+    /// Whether the host's bail word was set as the program started
+    /// ([`super::card_bail`]): read once, in the entry block, at the first loop.
+    bail: Option<V>,
     /// See [`Lowered::waits`].
     waits: super::bitcode::Waits,
 }
@@ -2609,6 +2612,7 @@ impl<'a> Lower<'a> {
             abort: None,
             waiting: HashSet::new(),
             last_count: None,
+            bail: None,
             waits: Default::default(),
         }
     }
@@ -13902,7 +13906,7 @@ impl<'a> Lower<'a> {
             LOOP_LIMIT => 1 << 12,
             named => named,
         };
-        let limit = self.s.m.i32(limit);
+        let limit = self.bailed_limit(c, limit);
         self.last_count = Some((next, limit));
         self.counters
             .get_mut(&to)
@@ -13912,6 +13916,36 @@ impl<'a> Lower<'a> {
         let over = self.s.m.cmp(c, p, next, limit);
         self.s.m.tag(over, Tag::Counter);
         over
+    }
+
+    /// The limit `limit` of a compute loop, in block `c`: with the host's bail
+    /// word ([`super::card_bail`]), [`super::BAIL_ROUNDS`] while the word was
+    /// set as the program started. The word is read once a thread, in the
+    /// entry block, at one place for every thread: what it reads is the
+    /// group's alike (as uniform as the limit itself).
+    fn bailed_limit(&mut self, c: usize, limit: u32) -> V {
+        let full = self.s.m.i32(limit);
+        if !(self.compute_program() && super::card_bail()) || limit <= super::BAIL_ROUNDS {
+            return full;
+        }
+        let set = match self.bail {
+            Some(set) => set,
+            None => {
+                let e = self.s.entry;
+                let h = self.s.root_uav_handle(super::SLOT_LOOP_CUTS);
+                let (res, i32t) = (self.s.t.res_ret, self.s.t.i32);
+                let (at, iu, mask, align) =
+                    (self.s.m.i32(4 * super::BAIL_WORD), self.s.m.undef(i32t), self.s.m.i8(1), self.s.m.i32(4));
+                let word = self.s.op(e, "rawBufferLoad.f32", Attr::ReadOnly, res, 139, &[h, at, iu, mask, align]);
+                let word = self.s.m.extract(e, word, 0);
+                let word = self.s.m.cast(e, Cast::Bitcast, word, i32t);
+                let zero = self.s.m.i32(0);
+                let set = self.s.m.cmp(e, pred::NE, word, zero);
+                *self.bail.insert(set)
+            }
+        };
+        let few = self.s.m.i32(super::BAIL_ROUNDS);
+        self.s.m.select(c, set, few, full)
     }
 
     /// The compare of the count [`Lower::count_iteration`] just made for the
