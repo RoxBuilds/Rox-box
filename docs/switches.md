@@ -4,7 +4,7 @@ Every `VICTORY_*` environment variable the source reads. This file is generated 
 
 To add a switch, write it in the code (`switch::on`, `toggled!` or a value read), describe it in a comment directly above the read, and run `cargo xtask switches`. `cargo xtask switches --check` (and `cargo test`) fail when this file is stale. `scripts\play.ps1` clears every other `VICTORY_*` variable; see [ARCHITECTURE.md](../ARCHITECTURE.md#configuration-and-switches).
 
-527 switches: 9 paths, 22 in `victory`, 6 in `victory-core`, 1 in `victory-formats`, 400 in `victory-gpu`, 34 in `victory-hle`, 9 in `victory-loader`, 46 in `victory-shader`.
+528 switches: 9 paths, 23 in `victory`, 6 in `victory-core`, 1 in `victory-formats`, 400 in `victory-gpu`, 34 in `victory-hle`, 9 in `victory-loader`, 46 in `victory-shader`.
 
 How to read the tables:
 
@@ -54,6 +54,7 @@ Folders and files, also settable under `[paths]` in `victory.toml` (the environm
 | `VICTORY_TRANSLATE_KIND` | value |  | `VICTORY_TRANSLATE_KIND=builder\|walks\|ray-tracing`: only the compute programs that keep their root parameters in a spilled user-data table (a ray-tracing structure builder's), only the programs that test structure nodes, or both; anything else: every program. | `apps/victory/src/translate.rs` |
 | `VICTORY_TRANSLATE_ONLY` | value |  |  | `apps/victory/src/translate.rs` |
 | `VICTORY_VIEW_LIMIT` | value |  | `VICTORY_VIEW_LIMIT=<null slot>`: translate as on a host whose view heap is capped | `apps/victory/src/main.rs` |
+| `VICTORY_WARM_LIBRARY` | value |  | `VICTORY_WARM_LIBRARY=0`: the settling process leaves the host pipeline library alone, as before (the run then has only the driver's cache). On by default: what it makes goes into the library the run loads. | `apps/victory/src/warm.rs` |
 | `VICTORY_WARM_SECONDS` | value |  | `VICTORY_WARM_SECONDS=<n>`: stop taking new shaders after n seconds (what is done stays in the cache; the next warm-up goes on from there). | `apps/victory/src/translate.rs` |
 | `VICTORY_WATCH` | value |  | Debugging aid: `VICTORY_WATCH=<rva>,...` (hex) logs the u32 at each title+rva whenever it changes, polled every 5 ms (an engine's state, say). | `apps/victory/src/run.rs`<br>`crates/victory-core/src/report.rs` |
 
