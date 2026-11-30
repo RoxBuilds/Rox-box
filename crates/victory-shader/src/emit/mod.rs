@@ -103,6 +103,8 @@ mod meetings_tests;
 #[cfg(all(test, windows))]
 mod pair_tests;
 #[cfg(all(test, windows))]
+mod rows_tests;
+#[cfg(all(test, windows))]
 mod serial_tests;
 mod own_bits;
 #[cfg(all(test, windows))]

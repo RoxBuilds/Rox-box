@@ -842,6 +842,31 @@ fn skip_loops() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_WAVE_SKIP_LOOPS").is_none_or(|v| v != "0"))
 }
 
+/// Whether [`endless_with_exec_clear`] knows that a VCC a lane compare wrote is clear in a
+/// wave with EXEC clear, so that a loop whose test is `s_cbranch_vccz` on such a compare
+/// (`do { ... } while (!any(i == last))`, a walk over a range of words the wave's lanes need)
+/// is one such a wave never leaves: on unless `VICTORY_WAVE_SKIP_VCC=0`. Without it the
+/// skip around such a loop was left out, and a wave or half-wave with no lane in it went
+/// round to the loop limit and left the program there: a tiled water program's local-light
+/// walk cut its lanes every frame, and the pixels they would have stored after the walk
+/// were never written (horizontal bands over the water, one half of a tile's rows each).
+/// `0`: the skips are left out as before.
+fn skip_vcc_loops() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| std::env::var_os("VICTORY_WAVE_SKIP_VCC").is_none_or(|v| v != "0"));
+    #[cfg(test)]
+    if let Some(on) = TEST_SKIP_VCC.get() {
+        return on;
+    }
+    on
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's own setting of [`skip_vcc_loops`] on its thread.
+    pub(crate) static TEST_SKIP_VCC: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// Whether a wave whose EXEC is clear when it enters `region` (blocks) could go round a loop
 /// of it for ever, whatever its scalars hold: a cycle of the region along the ways such a wave
 /// goes. The console never runs such code with EXEC clear (the branch that skips it is taken
@@ -851,7 +876,10 @@ fn skip_loops() -> bool {
 ///   clear ("some lane is left"), so `s_cbranch_scc0` on it is taken and `scc1` is not. The
 ///   compiler's `if` inside a loop leaves its SCC to a loop test after the join: with no
 ///   lane, the skip brings the clear SCC of the `s_and_saveexec` to a test that goes round
-///   while SCC is clear (`do { if (any) ...; } while (!done)`, `done` set inside the `if`).
+///   while SCC is clear (`do { if (any) ...; } while (!done)`, `done` set inside the `if`);
+/// - with [`skip_vcc_loops`], VCC that a lane compare (`v_cmp_*`, which writes 0 for every
+///   lane not in EXEC), or an AND of such a mask or of EXEC, may have written is clear, so
+///   `s_cbranch_vccz` on it is taken and `vccnz` is not.
 ///
 /// A branch on anything else may go either way: a cycle through it may end, and is not one.
 fn endless_with_exec_clear(p: &Program, region: &[bool]) -> bool {
@@ -890,6 +918,43 @@ fn endless_with_exec_clear(p: &Program, region: &[bool]) -> bool {
         }
         false
     };
+    // whether lane-mask dword `v` is clear in a wave with EXEC clear: a lane compare's, an AND
+    // with EXEC or with such a mask, or a join of such masks (a value met again on the way
+    // there, round a loop, holds what the others make it); `path`: the values on the way
+    fn clear_mask(
+        v: Value,
+        defs: &std::collections::HashMap<Value, &Inst>,
+        phis: &std::collections::HashMap<Value, &[Value]>,
+        path: &mut Vec<Value>,
+    ) -> bool {
+        if path.contains(&v) {
+            return true;
+        }
+        if path.len() > 32 {
+            return false;
+        }
+        path.push(v);
+        let clear = if let Some(args) = phis.get(&v) {
+            args.iter().all(|&a| clear_mask(a, defs, phis, path))
+        } else {
+            match defs.get(&v).map(|d| (d, d.name())) {
+                Some((_, n)) if n.starts_with("v_cmp_") => true,
+                Some((def, "s_and_b32" | "s_and_b64")) => {
+                    def.read(Reg::S(EXEC)).is_some()
+                        || def.read(Reg::S(EXEC + 1)).is_some()
+                        || def.reads.iter().any(|r| matches!(r.0, Reg::S(_)) && clear_mask(r.1, defs, phis, path))
+                }
+                _ => false,
+            }
+        };
+        path.pop();
+        clear
+    }
+    // VCC as a branch on it reads it: clear in a wave with EXEC clear
+    let clear_vcc = |last: &Inst| {
+        let clear = |v: Value| clear_mask(v, &defs, &phis, &mut Vec::new());
+        skip_vcc_loops() && last.read(Reg::S(VCC)).is_some_and(clear) && last.read(Reg::S(VCC + 1)).is_none_or(clear)
+    };
     // the one way a wave with EXEC clear leaves each block, where it is known
     let way: Vec<Option<usize>> = (0..n)
         .map(|b| {
@@ -905,6 +970,9 @@ fn endless_with_exec_clear(p: &Program, region: &[bool]) -> bool {
                         "s_cbranch_execnz" => not_taken,
                         n @ ("s_cbranch_scc0" | "s_cbranch_scc1") if last.read(Reg::Scc).is_some_and(&clear_scc) => {
                             if n == "s_cbranch_scc0" { taken } else { not_taken }
+                        }
+                        n @ ("s_cbranch_vccz" | "s_cbranch_vccnz") if clear_vcc(last) => {
+                            if n == "s_cbranch_vccz" { taken } else { not_taken }
                         }
                         _ => return None,
                     }
@@ -932,6 +1000,66 @@ fn endless_with_exec_clear(p: &Program, region: &[bool]) -> bool {
         for b in walk {
             state[b] = 2;
         }
+    }
+    // With [`skip_vcc_loops`]: also a loop whose own way out is one such a wave never takes
+    // and that holds a loop of its own, whose test may go either way (a walk over the bits of
+    // a scalar mask inside a walk over words, `while (!any(i == last))`). Such a wave
+    // goes round it for ever if from where it enters the region no way out of the region is
+    // left: every block of the region it may reach, taking both ways of the branches the
+    // above does not know, leads back into it.
+    skip_vcc_loops() && never_leaves(p, region, &way)
+}
+
+/// Whether a wave with EXEC clear that enters `region` (blocks) where one comes into it from
+/// outside may never reach a block outside it nor the program's end: `forced` gives the one way
+/// such a wave leaves a block where [`endless_with_exec_clear`] knows it (`None` where the
+/// branch may go either way, or the way leaves the region, or the block ends the program).
+fn never_leaves(p: &Program, region: &[bool], forced: &[Option<usize>]) -> bool {
+    let n = p.blocks.len();
+    // the ways a wave with EXEC clear may leave each block of the region; `None`: out of it
+    let ways = |b: usize| -> Vec<Option<usize>> {
+        let within = |t: usize| region[t].then_some(t);
+        if let Some(next) = forced[b] {
+            return vec![Some(next)];
+        }
+        match p.blocks[b].exit {
+            Exit::Jump(t) => vec![within(t)],
+            Exit::Branch { taken, not_taken } => {
+                let last = p.blocks[b].insts.last().map(Inst::name).unwrap_or("");
+                // (the ways the walk above knows, where they leave the region)
+                match last {
+                    "s_cbranch_execz" => vec![within(taken)],
+                    "s_cbranch_execnz" => vec![within(not_taken)],
+                    _ => vec![within(taken), within(not_taken)],
+                }
+            }
+            Exit::End | Exit::Indirect => vec![None],
+        }
+    };
+    // the blocks from which such a wave may leave the region, to a fixed point
+    let mut leaves = vec![false; n];
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for b in 0..n {
+            if region[b] && !leaves[b] && ways(b).iter().any(|w| w.is_none_or(|t| leaves[t])) {
+                leaves[b] = true;
+                changed = true;
+            }
+        }
+    }
+    // the blocks such a wave reaches from where it comes into the region
+    let mut reached = vec![false; n];
+    let mut stack: Vec<usize> =
+        (0..n).filter(|&b| region[b] && (p.blocks[b].preds.is_empty() || p.blocks[b].preds.iter().any(|&q| !region[q]))).collect();
+    while let Some(b) = stack.pop() {
+        if std::mem::replace(&mut reached[b], true) {
+            continue;
+        }
+        if !leaves[b] {
+            return true;
+        }
+        stack.extend(ways(b).into_iter().flatten());
     }
     false
 }
@@ -2015,6 +2143,47 @@ mod tests {
         let ends = skip(&loop_of_an_if(SCC1), &[]);
         assert_eq!(skips(&without_skips(&ends, false).expect("left out")), 1);
         assert_eq!(skips(&without_skips(&ends, true).expect("left out")), 1);
+    }
+
+    /// A walk over words as the compiler writes `for (i = first; ; i++) { walk the bits of a
+    /// scalar mask; if (any(i == last)) break; }`: an inner loop on a scalar test (which may go
+    /// either way), then a lane compare into VCC that `s_cbranch_vccz` goes round on. `test`
+    /// is what writes VCC.
+    fn walk_over_words(test: u32) -> [u32; 6] {
+        [
+            0x8119_8119, // L: s_add_i32 s25, s25, 1
+            0x901A_811A, // I: s_lshr_b32 s26, s26, 1
+            0xBF06_801A, // s_cmp_eq_u32 s26, 0
+            0xBF84_FFFD, // s_cbranch_scc0 I
+            test,        // VCC
+            0xBF86_FFFA, // s_cbranch_vccz L
+        ]
+    }
+
+    const LANE_COMPARE: u32 = 0x7D84_0219; // v_cmp_eq_u32 vcc, s25, v1
+    const SCALAR_VCC: u32 = 0xBEEA_0414; // s_mov_b64 vcc, s[20:21]
+
+    #[test]
+    fn a_skip_around_a_walk_a_wave_without_lanes_never_leaves_is_kept() {
+        // with EXEC clear the compare writes VCC clear, and `vccz` goes round for ever: the
+        // skip stays (the console takes it), unless `VICTORY_WAVE_SKIP_VCC=0`
+        let endless = skip(&walk_over_words(LANE_COMPARE), &[]);
+        TEST_SKIP_VCC.set(Some(true));
+        let kept = (without_skips(&endless, false).is_none(), without_skips(&endless, true).is_none());
+        TEST_SKIP_VCC.set(Some(false));
+        let before = (without_skips(&endless, false).is_some(), without_skips(&endless, true).is_some());
+        // a VCC a scalar wrote may hold anything: the walk may end, and the skip goes
+        TEST_SKIP_VCC.set(Some(true));
+        let ends = skip(&walk_over_words(SCALAR_VCC), &[]);
+        let left = without_skips(&ends, false).map(|p| skips(&p));
+        // the same walk with no inner loop: a cycle of known ways alone
+        let plain = skip(&[0x8119_8119, LANE_COMPARE, 0xBF86_FFFD], &[]);
+        let plain_kept = without_skips(&plain, false).is_none();
+        TEST_SKIP_VCC.set(None);
+        assert_eq!(kept, (true, true), "the skip around the walk is kept");
+        assert_eq!(before, (true, true), "with VICTORY_WAVE_SKIP_VCC=0 it is left out, as before");
+        assert_eq!(left, Some(0), "a walk on a scalar VCC: the skip is left out");
+        assert!(plain_kept, "a walk without an inner loop");
     }
 
     #[test]
