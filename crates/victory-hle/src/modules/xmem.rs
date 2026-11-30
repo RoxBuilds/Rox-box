@@ -144,6 +144,21 @@ fn commits() -> MutexGuard<'static, Ranges> {
     COMMITS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// The title's committed ranges as [`COMMITS`] keeps them (in order,
+/// joined), for the GPU side's walk of the address space (`[memory.map]`'s
+/// `walk_*`): `false`, and nothing given, when they are not kept or the table
+/// is in use (nothing is waited for).
+pub fn committed_ranges(out: &mut Vec<(usize, usize)>) -> bool {
+    if told() != Told::Held {
+        return false;
+    }
+    let Ok(commits) = COMMITS.try_lock() else {
+        return false;
+    };
+    out.extend(commits.map.iter().map(|(&start, &end)| (start, end)));
+    true
+}
+
 /// The host's page.
 const HOST_PAGE: usize = 4 << 10;
 

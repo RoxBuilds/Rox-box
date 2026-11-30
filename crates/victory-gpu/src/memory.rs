@@ -644,6 +644,7 @@ impl Memory {
             return;
         }
         let started = std::time::Instant::now();
+        let (looked, changed) = (self.stats.looked, self.stats.changed);
         let answer = crate::watch::writes((first * PAGE) as usize, (end * PAGE) as usize, true);
         for page in first..end {
             let Some(held) = self.pages.get_mut(&page) else {
@@ -677,6 +678,11 @@ impl Memory {
             if never {
                 shadow.resend(base, base + PAGE as usize);
             }
+        }
+        {
+            use victory_pipeline::report::Figure as F;
+            let pieces = (self.stats.looked - looked) * (PAGE / PIECE as u64);
+            crate::runreport::sync(&[(F::SyncUpByAddressPieces, pieces), (F::SyncUpByAddressBytes, self.stats.changed - changed)]);
         }
         self.stats.micros += started.elapsed().as_micros() as u64;
     }
@@ -875,6 +881,7 @@ impl Memory {
             }
         }
         self.stats.faults += pages.len() as u64;
+        crate::runreport::sync(&[(victory_pipeline::report::Figure::SyncByAddressNoCopy, pages.len() as u64)]);
         // Each is an access that read 0 or was dropped.
         static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let said = SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1086,6 +1093,56 @@ fn merge(title: &[u8; PIECE], ours: &mut [u8], never: bool) -> usize {
         }
     }
     changed
+}
+
+/// Diagnostics (the standing check, `host::upcheck`, at a moment with
+/// nothing in the air): every page held in an arena, but for those packed
+/// structures have bytes in (the card holds what the builder made of them,
+/// title memory does not), against title memory. `say` gets the title page
+/// number, the words that differ and the first (its address, the arena's
+/// value, title memory's) of a page not written since it was taken. The
+/// pages compared, the words that differ on pages not written since, the
+/// pages written since and not taken yet (behind); `None` if the module is
+/// in use (nothing is waited for).
+pub(crate) fn sync_check(say: &mut dyn FnMut(u64, usize, (usize, u32, u32))) -> Option<[u64; 3]> {
+    let guard = MEMORY.try_lock().ok()?;
+    let Some(m) = guard.as_ref() else {
+        return Some([0; 3]);
+    };
+    let mut out = [0u64; 3];
+    let mut pages: Vec<u64> = m.pages.keys().copied().collect();
+    pages.sort_unstable();
+    let mut title = vec![0u8; PAGE as usize];
+    let word = |b: &[u8], k: usize| u32::from_le_bytes([b[k], b[k + 1], b[k + 2], b[k + 3]]);
+    for page in pages {
+        let held = &m.pages[&page];
+        if held.owners > 0 || held.theirs || held.taken == 0 {
+            continue;
+        }
+        let (lo, hi) = ((page * PAGE) as usize, ((page + 1) * PAGE) as usize);
+        if !crate::texture::committed(lo as *const u8, PAGE as usize) {
+            continue;
+        }
+        crate::host::copy_mapped(title.as_mut_ptr(), lo as *const u8, PAGE as usize, false);
+        // SAFETY: a page of an arena of ours, under the mutex.
+        let ours = unsafe { std::slice::from_raw_parts(held.at as *const u8, PAGE as usize) };
+        out[0] += 1;
+        if ours == title.as_slice() {
+            continue;
+        }
+        let written = crate::watch::writes(lo, hi, true)
+            .is_none_or(|(_, w)| w.iter().any(|&(p, at)| p == page as usize && at > held.taken));
+        if written {
+            out[2] += 1;
+            continue;
+        }
+        let differ: Vec<usize> = (0..PAGE as usize).step_by(4).filter(|&k| word(ours, k) != word(&title, k)).collect();
+        out[1] += differ.len() as u64;
+        if let Some(&k) = differ.first() {
+            say(page, differ.len(), (lo + k, word(ours, k), word(&title, k)));
+        }
+    }
+    Some(out)
 }
 
 /// Before a draw whose shader reads title memory by address: what its

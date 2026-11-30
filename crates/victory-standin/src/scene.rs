@@ -11,6 +11,8 @@ use victory_shader::native::synth;
 use crate::pc::*;
 use crate::{Failed, Memory, SIDE, Title};
 
+pub mod unified;
+
 fn first_difference(a: &[u8], b: &[u8]) -> Option<usize> {
     a.iter().zip(b).position(|(x, y)| x != y)
 }

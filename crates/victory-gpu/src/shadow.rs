@@ -34,6 +34,8 @@ pub(crate) use wc::line as wc_line;
 // that nothing of `host.rs` changes for it.)
 #[path = "host/tilepool.rs"]
 mod tilepool;
+#[cfg(test)]
+pub(crate) use tilepool::reserved_buffer as reserved_buffer_for_tests;
 
 /// At the top of `Host::card_before`, before anything of the submission is
 /// on `queue`: sparse windows get the tiles asked for and idle ones lose
@@ -333,12 +335,14 @@ fn plain_memory(size: u64) -> Option<*mut u8> {
     }
     PLAIN[0].fetch_add(1, Ordering::Relaxed);
     PLAIN[1].fetch_add(size, Ordering::Relaxed);
+    crate::memwalk::note(data.cast(), size as usize, crate::memwalk::Ours::PlainSides);
     Some(data.cast())
 }
 
 /// Gives [`plain_memory`] of `size` bytes back.
 fn plain_free(data: *mut u8, size: usize) {
     use windows_sys::Win32::System::Memory as mem;
+    crate::memwalk::forget(data);
     // SAFETY: an allocation of `plain_memory` (or a cell's reservation), with
     // its copy gone: nothing reads it any more.
     unsafe { mem::VirtualFree(data.cast(), 0, mem::MEM_RELEASE) };
@@ -672,6 +676,14 @@ pub(crate) fn card_stats() -> [u64; 10] {
     let mut out = [0u64; 10];
     for (i, stat) in CARD_STATS.iter().enumerate() {
         out[i] = stat.swap(0, Ordering::Relaxed);
+    }
+    {
+        use victory_pipeline::report::Figure as F;
+        crate::runreport::sync(&[
+            (F::SyncUpCardSidesBytes, out[0]),
+            (F::SyncBackCardPieces, out[2]),
+            (F::SyncBackCardFetchedBytes, out[4]),
+        ]);
     }
     out[7] = CARDED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|w| w.strong_count() > 0).count() as u64;
     out[8] = CARD_BYTES[0].load(Ordering::Relaxed)
@@ -2364,8 +2376,18 @@ static BACK_CLASS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 /// where the card does the search (`VICTORY_CARD_BUFFERS_MIN_MB`); a
 /// window outside buffers cannot as the code stands.
 pub(crate) fn back_line(frames: f64) {
-    let c: Vec<f64> = BACK_CLASS.iter().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames).collect();
-    let d = DECLARED.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
+    let c = BACK_CLASS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    let d = DECLARED.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    {
+        use victory_pipeline::report::Figure as F;
+        crate::runreport::sync(&[
+            (F::SyncBackDeclaredBytes, d[1] + d[3]),
+            (F::SyncBackSnapshotBytes, c[0] + c[1]),
+            (F::SyncBackComparedBytes, c[2] + c[3]),
+        ]);
+    }
+    let c: Vec<f64> = c.iter().map(|&c| c as f64 / frames).collect();
+    let d = d.map(|c| c as f64 / frames);
     if c.iter().all(|&v| v == 0.0) {
         return;
     }
@@ -2793,7 +2815,10 @@ pub(crate) fn stale_why() -> &'static str {
 
 /// [`MERGED`], taken.
 pub(crate) fn merged_stats() -> [u64; 3] {
-    [0, 1, 2].map(|i| MERGED[i].swap(0, Ordering::Relaxed))
+    let merged = [0, 1, 2].map(|i| MERGED[i].swap(0, Ordering::Relaxed));
+    use victory_pipeline::report::Figure as F;
+    crate::runreport::sync(&[(F::SyncUpUnderWritesPages, merged[0]), (F::SyncUpUnderWritesBytes, merged[2])]);
+    merged
 }
 
 /// The runs of bytes where `now` differs from `was` (of one length), as
@@ -3686,6 +3711,12 @@ pub(crate) fn hurry_sparse() {
 /// copies, and tiles given to sparse windows. The tables are looked at
 /// without waiting for their locks; a look that finds one held gives what it
 /// found last.
+/// The CPU sides of sparse windows committed now (their tiles), for the
+/// run report's memory map: in no other category.
+pub(crate) fn report_sparse_sides() -> u64 {
+    sparse::cpu_sides_now()
+}
+
 pub(crate) fn report_memory() -> [u64; 5] {
     // Windows not sparse, windows in all (their lengths), snapshot buffers.
     static LAST: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
@@ -7398,6 +7429,7 @@ pub(crate) fn no_copy_tell(now: u64) {
     }
     let n = NO_COPY.swap(0, Ordering::Relaxed);
     if n > 0 {
+        crate::runreport::sync(&[(victory_pipeline::report::Figure::SyncNoHostCopy, n)]);
         tracing::warn!("ranges with no host copy this frame: {n}");
     }
 }

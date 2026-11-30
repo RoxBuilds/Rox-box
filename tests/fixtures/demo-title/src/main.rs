@@ -29,6 +29,17 @@
 //! memory, and stops at the first mismatch with one line saying what and
 //! where (exit code 1).
 //!
+//! `--memory`: each frame also runs the unified-memory scene
+//! (`victory_standin::scene::unified`: a whole-heap view written at offsets
+//! from job records beside a constant ring, a page at two addresses, a read
+//! back after a label and after the fence, a page both processors write, a
+//! remap under a live view, a pointer chase, descriptors copied as bytes),
+//! through the console's memory calls it imports from `xmem.dll`, and
+//! checks each part after each frame. Two known behaviours of title memory
+//! by address are counted and said, not failed on (`--strict` fails on them
+//! too): accesses of the chase lost to a page the card reaches for the first
+//! time, and lanes that followed a pointer from an older copy of a page.
+//!
 //! `--frames <n>`: frames to render (default 300, five seconds at the 60 a
 //! second it asks for). After them, `--return <code>` returns `code` from
 //! `main`, `--exit <code>` calls the C runtime's `exit(code)`, and
@@ -62,6 +73,7 @@ use victory_standin::pc::{
     COMMON, COPY_DEST, COPY_SOURCE, DEFAULT_HEAP, HRESULT, Iid, Obj, RENDER_TARGET, Rect,
     UPLOAD_HEAP, VirtualMemory,
 };
+use victory_standin::scene::unified::{Unified, XMem};
 use victory_standin::scene::{
     BufferCopy, Compute, DrawCall, Drawing, ReadBack, TiledTexture, first_far, step,
 };
@@ -82,6 +94,29 @@ unsafe extern "system" {
         blob: *mut *mut c_void,
         error: *mut *mut c_void,
     ) -> HRESULT;
+}
+
+// The console's memory calls (served by Rox-box, as `d3d12_xs.dll` is).
+#[link(name = "xmem", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn XMemVirtualAlloc(base: *mut c_void, size: usize, kind: u32, flags: u64, protect: u32) -> *mut c_void;
+    fn XMemAllocatePhysicalPages(flags: u64, count: *mut usize, pages: *mut usize) -> i32;
+    fn XMemMapPhysicalPages(address: *mut c_void, count: usize, pages: *const usize) -> *mut c_void;
+}
+
+extern "system" fn virtual_alloc(base: *mut c_void, size: usize, kind: u32, flags: u64, protect: u32) -> *mut c_void {
+    // SAFETY: the import, with the arguments the scene passes it.
+    unsafe { XMemVirtualAlloc(base, size, kind, flags, protect) }
+}
+
+extern "system" fn allocate_pages(flags: u64, count: *mut usize, pages: *mut usize) -> i32 {
+    // SAFETY: as above.
+    unsafe { XMemAllocatePhysicalPages(flags, count, pages) }
+}
+
+extern "system" fn map_pages(address: *mut c_void, count: usize, pages: *const usize) -> *mut c_void {
+    // SAFETY: as above.
+    unsafe { XMemMapPhysicalPages(address, count, pages) }
 }
 
 // The C runtime's argument list and its `exit` (`api-ms-win-crt-runtime`).
@@ -140,17 +175,17 @@ fn main() -> ExitCode {
         println!("demo title failed: its command line does not start with its own name alone");
         return ExitCode::FAILURE;
     }
-    let (frames, end, alive) = match asked(&crt[1..]) {
+    let Asked { frames, end, alive, memory } = match asked(&crt[1..]) {
         Ok(asked) => asked,
         Err(problem) => {
             println!(
                 "demo title: {problem} (it takes --frames <n>, 1 or more, one of --return, --exit \
-                 or --exit-process <code>, and --alive)"
+                 or --exit-process <code>, --alive, --memory and --strict)"
             );
             return ExitCode::from(2);
         }
     };
-    match run(frames, alive) {
+    match run(frames, alive, memory) {
         Ok(lines) => {
             for line in lines {
                 println!("demo title: {line}");
@@ -220,11 +255,22 @@ fn lines_agree() -> bool {
     }
 }
 
-fn asked(args: &[String]) -> Result<(u32, End, bool), String> {
+/// What the arguments ask for.
+struct Asked {
+    frames: u32,
+    end: End,
+    alive: bool,
+    /// The unified-memory scene: `None` off; else whether its known
+    /// behaviours fail the run too (`--strict`).
+    memory: Option<bool>,
+}
+
+fn asked(args: &[String]) -> Result<Asked, String> {
     let mut args = args.iter();
     let mut frames = FRAMES;
     let mut end = None;
     let mut alive = false;
+    let (mut memory, mut strict) = (false, false);
     let code = |what: &str, arg: Option<&String>| -> Result<u32, String> {
         arg.and_then(|n| n.parse().ok())
             .filter(|&n: &u32| n <= 255)
@@ -247,6 +293,14 @@ fn asked(args: &[String]) -> Result<(u32, End, bool), String> {
                 alive = true;
                 None
             }
+            "--memory" => {
+                memory = true;
+                None
+            }
+            "--strict" => {
+                strict = true;
+                None
+            }
             other => return Err(format!("unknown argument {other:?}")),
         };
         if let Some(ends) = ends {
@@ -256,7 +310,15 @@ fn asked(args: &[String]) -> Result<(u32, End, bool), String> {
             end = Some(ends);
         }
     }
-    Ok((frames, end.unwrap_or(End::Return(0)), alive))
+    if strict && !memory {
+        return Err("--strict is of --memory".to_owned());
+    }
+    Ok(Asked {
+        frames,
+        end: end.unwrap_or(End::Return(0)),
+        alive,
+        memory: memory.then_some(strict),
+    })
 }
 
 /// The quarters of the target: the two draws take the top ones, the clear
@@ -283,7 +345,7 @@ const BOTTOM_LEFT: Rect = Rect {
 
 /// The frames, and beside them its threads and DLLs; the lines that say
 /// what was checked (without the demo's name), or the first mismatch.
-fn run(frames: u32, alive: bool) -> Result<Vec<String>, Failed> {
+fn run(frames: u32, alive: bool, memory: Option<bool>) -> Result<Vec<String>, Failed> {
     // SAFETY: a plain query of the calling thread.
     let main_thread = unsafe { win::GetCurrentThreadId() };
     // Before anything uses them: the executable heard of its process's
@@ -326,6 +388,19 @@ fn run(frames: u32, alive: bool) -> Result<Vec<String>, Failed> {
     let mut compute = Compute::new(&title)?;
     let drawing = Drawing::new(&title)?;
     let mut picture = ReadBack::new(&title)?;
+    let xmem = XMem {
+        virtual_alloc,
+        allocate_pages,
+        map_pages,
+    };
+    let mut unified = memory.map(|_| Unified::new(&title, xmem)).transpose()?;
+    // The chase's known behaviours (`scene::unified::Outcome`): the frames
+    // with lanes that read 0 from a page reached for the first time, and with
+    // lanes that followed an older pointer, and the lanes.
+    let (mut lost_frames, mut lost) = (Vec::new(), 0);
+    let (mut stale_frames, mut stale, mut old_values) = (Vec::new(), 0, 0);
+    // Frames whose label came before some of the jobs' stores, and the lanes.
+    let (mut early_frames, mut early) = (Vec::new(), 0);
     // The buffer the workers fill (an upload heap), and the one the GPU
     // copies it into (a default heap), which the title reads back.
     let parts = threads::WAYS.len() * threads::PART;
@@ -410,6 +485,10 @@ fn run(frames: u32, alive: bool) -> Result<Vec<String>, Failed> {
             },
         ];
         let clear = [0.1, (f % 60) as f32 / 60.0, 0.4, 1.0];
+        let frame = f + 1;
+        if let Some(u) = unified.as_mut() {
+            u.before(f).map_err(|Failed(e)| format!("frame {frame}: {e}"))?;
+        }
         title.frame(|t| {
             buffers.record(t);
             compute.record_dispatch(t, constants);
@@ -426,12 +505,52 @@ fn run(frames: u32, alive: bool) -> Result<Vec<String>, Failed> {
             t.transition(t.target, RENDER_TARGET, COPY_SOURCE);
             picture.record(t);
             t.transition(t.target, COPY_SOURCE, COMMON);
+            if let Some(u) = unified.as_ref() {
+                u.record(t, f);
+            }
             Ok(())
         })?;
+        if let Some(u) = unified.as_mut() {
+            u.in_flight(f);
+        }
         title.present_with(token)?;
+        if let Some(u) = unified.as_mut() {
+            u.wait_label(f, std::time::Duration::from_secs(10))
+                .map_err(|Failed(e)| format!("frame {frame}: {e}"))?;
+        }
         title.sync()?;
         // What came back into the title's own memory.
-        let frame = f + 1;
+        if let Some(u) = unified.as_mut() {
+            let outcome = u.check(f).map_err(|Failed(e)| format!("frame {frame}: {e}"))?;
+            if outcome.chase_lost > 0 {
+                lost_frames.push(frame);
+                lost += outcome.chase_lost;
+            }
+            if outcome.chase_stale > 0 {
+                stale_frames.push(frame);
+                stale += outcome.chase_stale;
+                old_values += outcome.chase_old_values;
+            }
+            if outcome.label_early > 0 {
+                early_frames.push(frame);
+                early += outcome.label_early;
+            }
+            if memory == Some(true) && outcome.label_early > 0 {
+                return Err(format!(
+                    "frame {frame}: (c) {} of the jobs' stores were not in its memory when the label written after them was",
+                    outcome.label_early
+                )
+                .into());
+            }
+            if memory == Some(true) && outcome.chase_lost + outcome.chase_stale > 0 {
+                return Err(format!(
+                    "frame {frame}: (f) of the chase's lanes {} read 0 from a page the card reached for the first time, {} \
+                     followed a pointer the title had changed",
+                    outcome.chase_lost, outcome.chase_stale
+                )
+                .into());
+            }
+        }
         if let Some(at) = buffers.differs() {
             return Err(format!(
                 "frame {frame}: the buffer copy differs from what the title wrote at byte {at}"
@@ -470,6 +589,25 @@ fn run(frames: u32, alive: bool) -> Result<Vec<String>, Failed> {
     lines.push(
         "its picture, copied into a buffer it maps (CopyTextureRegion), matched what it drew in every frame".into(),
     );
+    if unified.is_some() {
+        lines.push(
+            "unified memory: (a) the whole-heap view's stores at the job records' offsets, beside the constant ring, \
+             (b) the page at two addresses, (c) the stores read after the fence, (d) the page both wrote, (e) the remap \
+             under a live view and (g) the records copied as bytes matched in every frame"
+                .into(),
+        );
+        lines.push(format!(
+            "unified memory: (c) the stores read after the label written behind them matched but for {early} lanes not \
+             there yet, in frames {}",
+            frames_said(&early_frames)
+        ));
+        lines.push(format!(
+            "unified memory: (f) the pointer chase matched but for {lost} lanes that read 0 from pages the card reached \
+             for the first time, in frames {lost_frames:?}, and {stale} lanes that followed a pointer the title had \
+             changed ({old_values} of them to a value of an earlier frame), in frames {}",
+            frames_said(&stale_frames)
+        ));
+    }
     if alive {
         workers.stuck()?;
     }
@@ -515,6 +653,22 @@ fn run(frames: u32, alive: bool) -> Result<Vec<String>, Failed> {
         ));
     }
     Ok(lines)
+}
+
+/// Frame numbers in order, runs of consecutive ones joined (`3-9, 12`).
+fn frames_said(frames: &[u32]) -> String {
+    let mut runs: Vec<(u32, u32)> = Vec::new();
+    for &f in frames {
+        match runs.last_mut() {
+            Some((_, last)) if *last + 1 == f => *last = f,
+            _ => runs.push((f, f)),
+        }
+    }
+    let said: Vec<String> = runs
+        .iter()
+        .map(|&(a, b)| if a == b { a.to_string() } else { format!("{a}-{b}") })
+        .collect();
+    if said.is_empty() { "none".to_owned() } else { said.join(", ") }
 }
 
 /// The picture it drew in a frame, as rows of [`SIDE`] RGBA8 pixels: the

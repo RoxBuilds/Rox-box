@@ -106,6 +106,8 @@ const SECTIONS: &[&str] = &[
     "memory.views",
     "memory.map",
     "memory.map.peak",
+    "memory.sync",
+    "memory.sync.steady",
     "textures",
     "unimplemented",
     "selftest",
@@ -780,6 +782,9 @@ pub fn start(cfg: &victory_core::Config) {
     report::add_sampler(victory_gpu::report_sample);
     // The runtime's views of title pages (`[memory.views]`).
     report::add_sampler(victory_hle::modules::xmem::report_sample);
+    // The walk of the address space (`[memory.map]`'s `walk_*`) tells the
+    // title's committed ranges apart.
+    victory_gpu::title_ranges_from(victory_hle::modules::xmem::committed_ranges);
     let _ = report::begin(dir);
 }
 

@@ -18,7 +18,9 @@
 //! translated compute program whose stores land in title memory, and a
 //! translated vertex and pixel program drawn from a vertex buffer in title
 //! memory. The shader containers come from `victory_shader::native::synth`,
-//! written from the public instruction encodings.
+//! written from the public instruction encodings. Beside it, the demo title
+//! runs the unified-memory scene ([`scene::unified`]), which needs the
+//! console's memory calls of a runtime.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::cell::Cell;
@@ -50,6 +52,10 @@ pub const INTERFACE_VERSION: u32 = 0x0002_0004;
 /// The side of the render target and the window: small, so that a frame
 /// costs the card nothing.
 pub const SIDE: u32 = 64;
+
+/// Bytes of a view's descriptor in a heap (the device's increment size: a
+/// title that copies descriptors as bytes moves whole ones of this size).
+pub const VIEW_STEP: u32 = 32;
 
 /// What went wrong, in our words.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -119,6 +125,21 @@ type MakeCommitted = extern "system" fn(
     *const Iid,
     *mut Obj,
 ) -> HRESULT;
+type MakeMemoryHeap = extern "system" fn(Obj, *const ResourceHeapDesc, *const Iid, *mut Obj) -> HRESULT;
+type MakePlaced = extern "system" fn(
+    Obj,
+    Obj,
+    u64,
+    *const ResourceDesc,
+    u32,
+    *const c_void,
+    *const Iid,
+    *mut Obj,
+) -> HRESULT;
+type MakeAt =
+    extern "system" fn(Obj, u64, *const ResourceDesc1, u32, *const c_void, *const Iid, *mut Obj) -> HRESULT;
+type WriteValue = extern "system" fn(Obj, u64, u32, u32, u32);
+type Increment = extern "system" fn(Obj, u32) -> u32;
 type MakeRtv = extern "system" fn(Obj, Obj, *const c_void, u64);
 type MakeUav = extern "system" fn(Obj, Obj, Obj, *const RawUav, u64);
 type MakeRoot = extern "system" fn(Obj, u32, *const u8, usize, *const Iid, *mut Obj) -> HRESULT;
@@ -173,6 +194,17 @@ pub struct Memory {
 }
 
 impl Memory {
+    /// `len` bytes of title memory at `at` that the title has itself (its
+    /// own allocations, not a resource's `Map`).
+    ///
+    /// # Safety
+    ///
+    /// `len` bytes from `at` are committed and stay so for the rest of the
+    /// process, and nothing else hands out a `&mut` view of them.
+    pub unsafe fn of_title(at: *mut u8, len: usize) -> Memory {
+        Memory { at, len }
+    }
+
     pub fn address(&self) -> u64 {
         self.at as u64
     }
@@ -302,20 +334,7 @@ impl Title {
     }
 
     pub fn buffer(&self, heap: u32, bytes: u64, flags: u32) -> Result<Obj, Failed> {
-        let desc = ResourceDesc {
-            dimension: BUFFER,
-            alignment: 0,
-            width: bytes,
-            height: 1,
-            depth_or_array_size: 1,
-            mip_levels: 1,
-            format: 0,
-            sample_count: 1,
-            sample_quality: 0,
-            layout: 1,
-            flags,
-        };
-        self.committed(heap, &desc, COMMON)
+        self.committed(heap, &Self::buffer_desc(bytes, flags), COMMON)
     }
 
     /// A [`SIDE`]-square RGBA8 texture in the console's own choice of
@@ -401,6 +420,115 @@ impl Title {
 
     pub fn raw_uav(&self, resource: Obj, view: &RawUav, cpu: u64) {
         slot::<MakeUav>(self.device, 0x98)(self.device, resource, std::ptr::null(), view, cpu);
+    }
+
+    /// A descriptor heap of `count` views; shader-visible or not; its
+    /// descriptors in the title's own memory at `placed` (`None`: the
+    /// heap's own), as newer titles pass after the description. Its first
+    /// CPU and GPU handles.
+    pub fn view_heap_at(&self, count: u32, visible: bool, placed: Option<u64>) -> Result<(Obj, u64, u64), Failed> {
+        let mut heap = std::ptr::null();
+        let desc = HeapDesc {
+            kind: VIEW_HEAP,
+            count,
+            flags: if visible { SHADER_VISIBLE } else { 0 },
+            nodes: 0,
+            after: placed.map_or([0; 2], |at| [at, u64::from(count) * u64::from(VIEW_STEP)]),
+        };
+        check(
+            "CreateDescriptorHeap",
+            slot::<MakeHeap>(self.device, 0x70)(self.device, &desc, &DESCRIPTOR_HEAP, &mut heap),
+        )?;
+        Ok((
+            heap,
+            slot::<HeapStart>(heap, 0x48)(heap),
+            slot::<HeapStart>(heap, 0x50)(heap),
+        ))
+    }
+
+    /// The bytes from one descriptor of a heap of `kind` to the next
+    /// (`GetDescriptorHandleIncrementSize`).
+    pub fn descriptor_step(&self, kind: u32) -> u32 {
+        slot::<Increment>(self.device, 0x78)(self.device, kind)
+    }
+
+    /// A heap of `bytes` of memory of the heap type `kind` (`CreateHeap`),
+    /// which placed resources are cut from.
+    pub fn memory_heap(&self, kind: u32, bytes: u64) -> Result<Obj, Failed> {
+        let desc = ResourceHeapDesc {
+            size: bytes,
+            properties: HeapProperties {
+                kind,
+                cpu_pages: 0,
+                pool: 0,
+                creation_nodes: 0,
+                visible_nodes: 0,
+            },
+            alignment: 0,
+            flags: 0,
+        };
+        let mut heap = std::ptr::null();
+        check(
+            "CreateHeap",
+            slot::<MakeMemoryHeap>(self.device, 0xe0)(self.device, &desc, &MEMORY_HEAP, &mut heap),
+        )?;
+        Ok(heap)
+    }
+
+    /// A buffer of `bytes` placed at `offset` of `heap` (`CreatePlacedResource`).
+    pub fn placed_buffer(&self, heap: Obj, offset: u64, bytes: u64, flags: u32) -> Result<Obj, Failed> {
+        let desc = Self::buffer_desc(bytes, flags);
+        let mut out = std::ptr::null();
+        check(
+            "CreatePlacedResource",
+            slot::<MakePlaced>(self.device, 0xe8)(
+                self.device,
+                heap,
+                offset,
+                &desc,
+                COMMON,
+                std::ptr::null(),
+                &RESOURCE,
+                &mut out,
+            ),
+        )?;
+        Ok(out)
+    }
+
+    /// A buffer of `bytes` at a title address the title mapped itself
+    /// (device method 0x428, a placed resource at a virtual address).
+    pub fn buffer_at(&self, address: u64, bytes: u64, flags: u32) -> Result<Obj, Failed> {
+        let desc = ResourceDesc1::of(&Self::buffer_desc(bytes, flags));
+        let mut out = std::ptr::null();
+        check(
+            "CreatePlacedResourceX",
+            slot::<MakeAt>(self.device, 0x428)(
+                self.device,
+                address,
+                &desc,
+                COMMON,
+                std::ptr::null(),
+                &RESOURCE,
+                &mut out,
+            ),
+        )?;
+        Ok(out)
+    }
+
+    fn buffer_desc(bytes: u64, flags: u32) -> ResourceDesc {
+        ResourceDesc {
+            dimension: BUFFER,
+            alignment: 0,
+            width: bytes,
+            height: 1,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: 0,
+            sample_count: 1,
+            sample_quality: 0,
+            layout: 1,
+            flags,
+        }
     }
 
     /// Records one list (reset, `record`, close) and submits it.
@@ -703,5 +831,12 @@ impl Title {
 
     pub fn draw(&self, vertices: u32) {
         slot::<Draw>(self.list, 0x60)(self.list, vertices, 1, 0, 0);
+    }
+
+    /// The bottom-of-pipe write of `value` to the title address `address`
+    /// (a label the CPU waits on): done once the work before it has run.
+    /// 0x238 in the newer lists' layout (0x228 in the older).
+    pub fn write_value(&self, address: u64, value: u32) {
+        slot::<WriteValue>(self.list, 0x238)(self.list, address, value, 0, 0);
     }
 }

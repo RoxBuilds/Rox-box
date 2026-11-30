@@ -119,6 +119,63 @@ pub struct HeapDesc {
     pub after: [u64; 2],
 }
 
+/// `D3D12_HEAP_DESC`: a heap of memory that placed resources are cut from.
+#[repr(C)]
+pub struct ResourceHeapDesc {
+    pub size: u64,
+    pub properties: HeapProperties,
+    pub alignment: u64,
+    pub flags: u32,
+}
+
+/// `D3D12_RESOURCE_DESC1`: the plain description's fields, then the sampler
+/// feedback's mip region (left empty), right after `flags` (the plain one's
+/// padding is not in it).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ResourceDesc1 {
+    pub dimension: u32,
+    pub alignment: u64,
+    pub width: u64,
+    pub height: u32,
+    pub depth_or_array_size: u16,
+    pub mip_levels: u16,
+    pub format: u32,
+    pub sample_count: u32,
+    pub sample_quality: u32,
+    pub layout: u32,
+    pub flags: u32,
+    pub feedback_region: [u32; 3],
+}
+
+impl ResourceDesc1 {
+    /// `desc` with an empty mip region.
+    pub fn of(desc: &ResourceDesc) -> ResourceDesc1 {
+        ResourceDesc1 {
+            dimension: desc.dimension,
+            alignment: desc.alignment,
+            width: desc.width,
+            height: desc.height,
+            depth_or_array_size: desc.depth_or_array_size,
+            mip_levels: desc.mip_levels,
+            format: desc.format,
+            sample_count: desc.sample_count,
+            sample_quality: desc.sample_quality,
+            layout: desc.layout,
+            flags: desc.flags,
+            feedback_region: [0; 3],
+        }
+    }
+}
+
+/// The interface id of a heap of memory (`ID3D12Heap`).
+pub const MEMORY_HEAP: Iid = guid(
+    0x6b3b2502,
+    0x6e51,
+    0x45b3,
+    [0x90, 0xee, 0x98, 0x84, 0x26, 0x5e, 0x8d, 0xf3],
+);
+
 /// `D3D12_HEAP_PROPERTIES`.
 #[repr(C)]
 pub struct HeapProperties {
@@ -631,6 +688,10 @@ mod tests {
         assert_eq!(size_of::<RootParameter>(), 32);
         assert_eq!(size_of::<RootDesc>(), 40);
         assert_eq!(size_of::<VirtualMemory>(), 0x20);
+        assert_eq!(size_of::<ResourceHeapDesc>(), 48);
+        assert_eq!(std::mem::offset_of!(ResourceHeapDesc, alignment), 32);
+        assert_eq!(size_of::<ResourceDesc1>(), 64);
+        assert_eq!(std::mem::offset_of!(ResourceDesc1, feedback_region), 52);
     }
 
     #[test]

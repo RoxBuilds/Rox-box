@@ -1112,6 +1112,7 @@ fn watched_memory(layout: Layout) -> Option<NonNull<u8>> {
     let at = unsafe {
         VirtualAlloc(std::ptr::null(), size, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
     };
+    crate::memwalk::note(at.cast(), size, crate::memwalk::Ours::Resources);
     let at = NonNull::new(at.cast::<u8>())?;
     // A reservation of its own: a submission's askings about ranges in it
     // may be one call (`crate::watch::title_memory_watched`).
@@ -1124,6 +1125,7 @@ impl Drop for Memory {
         if self.virtual_watched {
             use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
             crate::watch::title_memory_unwatched(self.ptr.as_ptr() as usize);
+            crate::memwalk::forget(self.ptr.as_ptr());
             // SAFETY: the base of the allocation `watched_memory` made.
             unsafe { VirtualFree(self.ptr.as_ptr().cast(), 0, MEM_RELEASE) };
             return;

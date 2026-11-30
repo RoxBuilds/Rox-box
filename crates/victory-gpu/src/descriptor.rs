@@ -711,6 +711,10 @@ pub(crate) fn sync_line(frames: f64) {
     }
     let [pages, looked, mirrored, micros, tabled, later, waited] = [0, 1, 2, 3, 4, 5, 6].map(|i| SYNCED[i].swap(0, std::sync::atomic::Ordering::Relaxed));
     let split = [0, 1, 2, 3, 4].map(|i| SYNC_SPLIT[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64);
+    {
+        use victory_pipeline::report::Figure as F;
+        crate::runreport::sync(&[(F::SyncUpHeapReadBytes, split[1] as u64), (F::SyncUpHeapRecords, mirrored)]);
+    }
     let kinds = [0, 1, 2, 3, 4].map(|i| SYNCED_KINDS[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames);
     let [in_place, short] = [0, 1].map(|i| SYNC_IN_PLACE[i].swap(0, std::sync::atomic::Ordering::Relaxed));
     let quick = [0, 1].map(|i| host::SPANS_QUICK[i].swap(0, std::sync::atomic::Ordering::Relaxed));

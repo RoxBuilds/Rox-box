@@ -371,7 +371,11 @@ fn a_poll_of_another_groups_store_ends_when_the_store_arrives() {
                 // left at the loop limit: nothing stored
                 0 => assert_eq!(rounds, 0, "{label}: group {g}"),
                 11 => {
-                    assert!((1..4096).contains(&rounds), "{label}: group {g} took {rounds} rounds");
+                    // A poll runs to the poll limit, not the 4,096 of other
+                    // loops: on a card busy with other work the store can take
+                    // more than 4,096 rounds to arrive.
+                    let most = super::poll_loop_limit().unwrap_or(1 << 12);
+                    assert!((1..most).contains(&rounds), "{label}: group {g} took {rounds} rounds");
                     seen += 1;
                 }
                 other => panic!("{label}: group {g} read {other}"),
