@@ -336,6 +336,11 @@ fn the_demo_title_runs_to_its_end_on_the_software_adapter() {
     ] {
         assert_eq!(ran.int("unimplemented", key), 0, "{key}:\n{text}");
     }
+    // The demo title asks for no pipeline as parts.
+    let serialized = ran.report["pipelines"]["serialized"].as_table().expect("[pipelines.serialized]");
+    for (key, n) in serialized {
+        assert_eq!(n.as_integer(), Some(0), "[pipelines.serialized] {key}:\n{text}");
+    }
     assert!(
         ran.report["unimplemented"].get("method").is_none()
             && ran.report["unimplemented"].get("import").is_none(),

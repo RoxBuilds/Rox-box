@@ -3311,6 +3311,7 @@ impl State {
         unsafe { list.list.Dispatch(x, y, z) };
         self.buffers_written();
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
+        crate::pipeline::ran(self.pipeline as This);
         if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
             && crate::ambient::on()
             && self.ambient(list, p, role)
@@ -3729,6 +3730,7 @@ impl State {
                     self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
                     self.mesh_scissor(list, false);
                     DRAWN.fetch_add(1, Ordering::Relaxed);
+                    crate::pipeline::ran(self.pipeline as This);
                     true
                 }
                 Err(_) => false,
@@ -4267,6 +4269,7 @@ impl State {
             };
             self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
             DRAWN.fetch_add(1, Ordering::Relaxed);
+            crate::pipeline::ran(self.pipeline as This);
         }
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -4379,6 +4382,7 @@ impl State {
             };
             self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
             DRAWN.fetch_add(1, Ordering::Relaxed);
+            crate::pipeline::ran(self.pipeline as This);
         }
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -4701,8 +4705,10 @@ impl State {
         // back (`crate::indirect`).
         if kind == DISPATCH {
             DISPATCHED.fetch_add(1, Ordering::Relaxed);
+            crate::pipeline::ran(self.pipeline as This);
         } else {
             DRAWN.fetch_add(1, Ordering::Relaxed);
+            crate::pipeline::ran(self.pipeline as This);
         }
         true
     }

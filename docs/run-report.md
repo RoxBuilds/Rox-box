@@ -178,7 +178,7 @@ what it holds and what it never does. Sections and keys, in order:
 
 | Key | Meaning |
 |---|---|
-| `format` | The report format's version (9; 8 had no `card_over_budget_*` keys in `[memory.pressure]`, no `[memory.fit]`, and no `card_textures_in_blocks_mib` or `card_not_named_mib` in `[memory.map]`; 7 counted in `card_relief_freed_mib` the blocks of textures made ahead that relief let go and that were made again at once, and had no `card_relief_in_blocks_mib`, `card_compact_blocks_released` or `card_compact_returned_mib`; 6 left the card's memory in use and the host lists' driver objects out of `[memory.map]`'s `accounted_total_mib`, so its `unaccounted_mib` held them, and had no `card_in_use_mib`, `host_lists_driver_estimate_mib`, `card_texture_blocks_free_mib`, `host_lists_idle`, `card_relief_looks` or `card_relief_freed_mib`; 5 had no figures of compute pipelines in `[gpu_time]` and no `asked_to_leave_out`; 4 had no `[gpu_time]`; 3 had no `[memory.map]`; 2 had no `kind`, and its `[frame_time]` left out the frames of the last part of a second, and a short run's `[frame_time.steady]` was all zeros; 1 had no `[frame_time]`, `[memory.pressure]`, `[textures]`, `first_draw_s`, `left_out_avg_steady` or `pipelines_gone_without`) |
+| `format` | The report format's version (10; 9 had no `[pipelines.serialized]`; 8 had no `card_over_budget_*` keys in `[memory.pressure]`, no `[memory.fit]`, and no `card_textures_in_blocks_mib` or `card_not_named_mib` in `[memory.map]`; 7 counted in `card_relief_freed_mib` the blocks of textures made ahead that relief let go and that were made again at once, and had no `card_relief_in_blocks_mib`, `card_compact_blocks_released` or `card_compact_returned_mib`; 6 left the card's memory in use and the host lists' driver objects out of `[memory.map]`'s `accounted_total_mib`, so its `unaccounted_mib` held them, and had no `card_in_use_mib`, `host_lists_driver_estimate_mib`, `card_texture_blocks_free_mib`, `host_lists_idle`, `card_relief_looks` or `card_relief_freed_mib`; 5 had no figures of compute pipelines in `[gpu_time]` and no `asked_to_leave_out`; 4 had no `[gpu_time]`; 3 had no `[memory.map]`; 2 had no `kind`, and its `[frame_time]` left out the frames of the last part of a second, and a short run's `[frame_time.steady]` was all zeros; 1 had no `[frame_time]`, `[memory.pressure]`, `[textures]`, `first_draw_s`, `left_out_avg_steady` or `pipelines_gone_without`) |
 | `kind` | `run` (`selftest` for [the self-test's report](#the-self-tests-report)) |
 | **`[rox_box]`** | |
 | `version`, `diagnostics` | Rox-box's version; whether it is a build with the `diagnostics` feature |
@@ -216,6 +216,7 @@ what it holds and what it never does. Sections and keys, in order:
 | **`[frame_time.preparing]`**, **`.steady`** | Per frame, ms of the submitting thread's preparing (`preparing_ms`) by part ([below](#reading-the-preparing)) |
 | **`[gpu_time]`**, **`[gpu_time.steady]`** | Per frame, the card's own time on the host queue by kind of work (the title's draws and dispatches, each kind of bookkeeping of ours), what our work moved, and the memory the budget governor saw meanwhile; the steady state as `[frame_time.steady]`'s ([below](#reading-the-gpu-time)) |
 | **`[pipelines]`** | `created_by_title`; host pipelines `host_made_now` (compiled during the run) and `host_from_library`; `host_failed` |
+| **`[pipelines.serialized]`** | Pipelines the title asked for as a description's parts, the device's `DeserializeGraphicsPipelineStateX` (0x1c8) and `DeserializeComputePipelineStateX` (0x218), the whole run ([below](#reading-the-serialized-pipelines)): calls `graphics_asked` and `compute_asked`; `made` (compute ones, with `VICTORY_SERIALIZED_PIPELINES=1`); the refused ones by why, `refused_switch_off` (compute with the switch off), `refused_graphics` (graphics ones are never made from parts), `refused_not_readable` (the description or a part did not read), `refused_bad_parts` (the parts made no program), each also in `pipelines_gone_without`; `ran`, draws and dispatches run on the host with pipelines made from parts; then the census of the distinct refused descriptions by their stages' shader hashes (`VICTORY_SERIALIZED_CENSUS`, sampled when the title has made no pipeline for 10 s), for graphics and compute: `*_distinct`, `*_same_shaders_made` (the title made a pipeline of the same shaders the normal way), `*_shaders_made_apart` (each shader came the normal way, not in one pipeline), `*_shader_never_made` (a shader never came the normal way: what the title went without); the rest of `*_distinct` have a stage whose hash is not known |
 | **`[shaders]`** | Translations `translated_now`, `from_cache`, `failed` |
 | **`[shaders.failures]`** | Failed translations by the translator's own kind (`not_a_container`, `malformed`, `native_code`, `unsupported`) and wording |
 | **`[memory]`** | In MiB: `process_commit_peak`, `working_set_peak`; `vram_peak` and `shared_peak` with the budget when each was reached (`QueryVideoMemoryInfo`, as the budget governor samples it); `out_of_memory_retried_ok` / `_failed`; `governor_level_changes`, `governor_worst_level` |
@@ -225,7 +226,7 @@ what it holds and what it never does. Sections and keys, in order:
 | **`[memory.view_copies]`** | Copies of buffer views' own bytes (views that begin off their copy's elements) since the start: `cut_from_blocks` (`VICTORY_VIEW_BYTES_POOL`), `own_buffers_made` (each a new buffer of the PC's memory the card shares, made resident and waited for); and the blocks they are cut from now, `blocks` and `blocks_mib`. With the pool on, `own_buffers_made` is the few copies longer than 64 KiB; with it off, every copy not made on a buffer let go of before. The blocks' bytes no copy holds are counted in `[memory.map]`'s `title_buffer_copies_mib` |
 | **`[textures]`** | Textures shaders pick from the view heap by index: uploads, slots waiting for their memory, a full card; texture refreshes per frame ([below](#reading-memory-pressure-and-textures)) |
 | **`[upscaler]`** | The host upscaler ([upscaling.md](upscaling.md); absent until the GPU side first gave its figures): `state` (`not_asked`: no title made an upscale context yet, `off`: `VICTORY_HOST_UPSCALER=0`, `no_dll`, `dll_refused`: it did not load, lacked an export or offered no FSR 3.1 or later, `ready`); `host_ran`, whether any upscale ran on it; `contexts` made on the host; `host_dispatches`, the upscales recorded on the host, and `title_dispatches`, those the title's own upscaler did instead; `failures`, host contexts or dispatches that failed (the title's own upscaler then does that context's upscales); `timed`, `card_ms_mean` and `card_ms_most`: the card's time of a host upscale, by GPU timestamps around it ([below](#reading-upscaler)) |
-| **`[unimplemented]`** | `methods_called` (distinct), `methods_lost` (calls that found the table full), `pipelines_gone_without` (calls of the device's pipeline creation methods that are not implemented, `DeserializeGraphicsPipelineStateX` and `DeserializeComputePipelineStateX` at 0x1c8 and 0x218: each a pipeline the title did not get that way), `imports_named`, `imports_other` and `imports_other_calls`; then one `[[unimplemented.method]]` per D3D12.X method not written yet that was called, those two included (`interface`, `offset` in its function table, `calls`) and one `[[unimplemented.import]]` per named import (`name`, `calls`) |
+| **`[unimplemented]`** | `methods_called` (distinct), `methods_lost` (calls that found the table full), `pipelines_gone_without` (calls of the device's pipeline creation methods that are not implemented, or were refused: `DeserializeGraphicsPipelineStateX` and `DeserializeComputePipelineStateX` at 0x1c8 and 0x218, each a pipeline the title did not get that way; `[pipelines.serialized]` says why, and whether the title made it the normal way instead), `imports_named`, `imports_other` and `imports_other_calls`; then one `[[unimplemented.method]]` per D3D12.X method not written yet that was called, those two included (`interface`, `offset` in its function table, `calls`) and one `[[unimplemented.import]]` per named import (`name`, `calls`) |
 
 ### Reading the frame figures
 
@@ -511,6 +512,10 @@ are mapped and unmapped.
 ### Reading `[upscaler]`
 
 Counted by the GPU side (`victory_gpu::upscale`). `title_dispatches` above 0 with `host_ran` true is a dispatch the host could not take (the log says why, once per reason); `failures` above 0 means the title's own upscaler did the context's upscales from then on. `card_ms_mean` is the number to compare with the title's own upscaler, which runs as translated compute and shows in `[gpu_time]`'s dispatches. The time is read from the stamps of a dispatch 64 dispatches later, or when the report is written, so the last few of a run may be left out.
+
+### Reading the serialized pipelines
+
+Counted by the GPU side (`victory_gpu::device`, `deserialize`). A description given to 0x1c8 or 0x218 holds no shader container but the console driver's parts of a pipeline; its stage code is the console compiler's for that pipeline, not the container's program, so it is told apart from what the title makes the normal way by the stages' shader hashes (the digest of the `HASH` part of the container each stage was compiled from). `graphics_same_shaders_made` near `graphics_distinct` says the title made those pipelines the normal way too: refusing them cost nothing but the calls. `*_shader_never_made` counts the pipelines it went without, for certain: a shader of theirs never reached us at all. With `VICTORY_SERIALIZED_PIPELINES=1`, `made` should match `compute_asked` and `ran` grow with the dispatches of those pipelines; `refused_bad_parts` above 0 is a layout we did not foresee (the log names the first ones).
 
 ### A sample
 
@@ -901,6 +906,30 @@ created_by_title = 4212
 host_made_now = 310
 host_from_library = 1402
 host_failed = 2
+
+[pipelines.serialized]
+# device methods 0x1c8 and 0x218: pipelines asked for as a description's parts
+graphics_asked = 30
+compute_asked = 9
+made = 3
+# refused (each counted in pipelines_gone_without): compute with VICTORY_SERIALIZED_PIPELINES off,
+# graphics (never made from parts), not readable, parts that made no program
+refused_switch_off = 6
+refused_graphics = 30
+refused_not_readable = 0
+refused_bad_parts = 0
+# draws and dispatches run on the host with pipelines made from parts
+ran = 120
+# distinct refused descriptions by their stages' shader hashes (VICTORY_SERIALIZED_CENSUS): the same
+# shaders also made the normal way in one pipeline, all made but apart, one never made
+graphics_distinct = 20
+graphics_same_shaders_made = 17
+graphics_shaders_made_apart = 0
+graphics_shader_never_made = 2
+compute_distinct = 0
+compute_same_shaders_made = 0
+compute_shaders_made_apart = 0
+compute_shader_never_made = 0
 
 [shaders]
 translated_now = 120

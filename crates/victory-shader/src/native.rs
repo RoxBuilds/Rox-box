@@ -71,6 +71,7 @@
 use crate::ShaderError::{self, Malformed};
 use crate::dxbc::{u32_at, u64_at};
 
+pub mod serialized;
 pub mod synth;
 
 const XDAT_OFFSET: usize = 0x18;

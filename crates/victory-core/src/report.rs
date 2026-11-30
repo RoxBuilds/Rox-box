@@ -68,8 +68,11 @@ use std::time::{Duration, Instant};
 /// `card_over_budget_mib_mean_when_over`), `[memory.fit]` (what the card's
 /// fit cut and held back), and to `[memory.map]` the bytes of host copies in
 /// blocks of textures (`card_textures_in_blocks_mib`) and the card's use no
-/// category names (`card_not_named_mib`).
-pub const FORMAT: u32 = 9;
+/// category names (`card_not_named_mib`). 10 adds `[pipelines.serialized]`:
+/// the pipelines asked for as a description's parts (device methods 0x1c8
+/// and 0x218), made, refused by why, run, and the census of the refused ones
+/// by their shaders.
+pub const FORMAT: u32 = 10;
 /// Reports kept in the folder: the newest, this one included.
 pub const KEEP: usize = 20;
 /// How often the helper thread writes the report while the run goes on.
@@ -427,9 +430,37 @@ pub enum Stat {
     CardOverBudgetUs,
     CardOverBudgetBytes,
     CardOverBudgetMost,
+    // `[pipelines.serialized]`: device methods 0x1c8 and 0x218
+    // (`Deserialize*PipelineStateX`).
+    /// Calls of each: graphics, compute.
+    SerializedAskedGraphics,
+    SerializedAskedCompute,
+    /// Pipelines made from a description's parts.
+    SerializedMade,
+    /// Calls refused, by why: compute ones with `VICTORY_SERIALIZED_PIPELINES`
+    /// off; graphics ones (not made from parts at all); descriptions or parts
+    /// that did not read; parts that made no program.
+    SerializedOff,
+    SerializedGraphics,
+    SerializedUnread,
+    SerializedBadParts,
+    /// Draws and dispatches run on the host with pipelines made from parts.
+    SerializedRan,
+    /// The census of refused descriptions by their stages' shader hashes,
+    /// graphics then compute: distinct ones; those the title also made the
+    /// normal way with the same shaders; those whose shaders all came that
+    /// way, not together; those with a shader that never did.
+    SerializedGraphicsDistinct,
+    SerializedGraphicsTwin,
+    SerializedGraphicsApart,
+    SerializedGraphicsNever,
+    SerializedComputeDistinct,
+    SerializedComputeTwin,
+    SerializedComputeApart,
+    SerializedComputeNever,
 }
 
-const STATS: usize = Stat::CardOverBudgetMost as usize + 1;
+const STATS: usize = Stat::SerializedComputeNever as usize + 1;
 static STAT: [AtomicU64; STATS] = [const { AtomicU64::new(0) }; STATS];
 
 /// One more of `stat`.
@@ -445,6 +476,11 @@ pub fn set(stat: Stat, value: u64) {
 /// `stat` is at least `value`.
 pub fn max(stat: Stat, value: u64) {
     STAT[stat as usize].fetch_max(value, Relaxed);
+}
+
+/// What `stat` holds now.
+pub fn get(stat: Stat) -> u64 {
+    STAT[stat as usize].load(Relaxed)
 }
 
 /// Why a draw, mesh dispatch or dispatch the title recorded was left out
@@ -3435,6 +3471,29 @@ fn run_sections(d: &mut Doc, s: &Snapshot) {
     d.int("host_made_now", s.stat(Stat::PipelinesMadeNow));
     d.int("host_from_library", s.stat(Stat::PipelinesFromLibrary));
     d.int("host_failed", s.stat(Stat::PipelinesFailed));
+    d.table("pipelines.serialized");
+    d.comment("device methods 0x1c8 and 0x218: pipelines asked for as a description's parts");
+    d.int("graphics_asked", s.stat(Stat::SerializedAskedGraphics));
+    d.int("compute_asked", s.stat(Stat::SerializedAskedCompute));
+    d.int("made", s.stat(Stat::SerializedMade));
+    d.comment("refused (each counted in pipelines_gone_without): compute with VICTORY_SERIALIZED_PIPELINES off,");
+    d.comment("graphics (never made from parts), not readable, parts that made no program");
+    d.int("refused_switch_off", s.stat(Stat::SerializedOff));
+    d.int("refused_graphics", s.stat(Stat::SerializedGraphics));
+    d.int("refused_not_readable", s.stat(Stat::SerializedUnread));
+    d.int("refused_bad_parts", s.stat(Stat::SerializedBadParts));
+    d.comment("draws and dispatches run on the host with pipelines made from parts");
+    d.int("ran", s.stat(Stat::SerializedRan));
+    d.comment("distinct refused descriptions by their stages' shader hashes (VICTORY_SERIALIZED_CENSUS): the same");
+    d.comment("shaders also made the normal way in one pipeline, all made but apart, one never made");
+    d.int("graphics_distinct", s.stat(Stat::SerializedGraphicsDistinct));
+    d.int("graphics_same_shaders_made", s.stat(Stat::SerializedGraphicsTwin));
+    d.int("graphics_shaders_made_apart", s.stat(Stat::SerializedGraphicsApart));
+    d.int("graphics_shader_never_made", s.stat(Stat::SerializedGraphicsNever));
+    d.int("compute_distinct", s.stat(Stat::SerializedComputeDistinct));
+    d.int("compute_same_shaders_made", s.stat(Stat::SerializedComputeTwin));
+    d.int("compute_shaders_made_apart", s.stat(Stat::SerializedComputeApart));
+    d.int("compute_shader_never_made", s.stat(Stat::SerializedComputeNever));
 
     d.table("shaders");
     d.int("translated_now", s.stat(Stat::ShadersTranslated));
@@ -3943,6 +4002,15 @@ mod tests {
             (Stat::DisplayWidth, 3840),
             (Stat::DisplayHeight, 2160),
             (Stat::PipelinesGoneWithout, 36),
+            (Stat::SerializedAskedGraphics, 30),
+            (Stat::SerializedAskedCompute, 9),
+            (Stat::SerializedMade, 3),
+            (Stat::SerializedOff, 6),
+            (Stat::SerializedGraphics, 30),
+            (Stat::SerializedRan, 120),
+            (Stat::SerializedGraphicsDistinct, 20),
+            (Stat::SerializedGraphicsTwin, 17),
+            (Stat::SerializedGraphicsNever, 2),
             (Stat::CommitCritical, 1),
             (Stat::CommitHeldBack, 14),
             (Stat::ResidentWaits, 52_000),
@@ -4371,6 +4439,28 @@ mod tests {
         assert_eq!(parsed["textures"]["picked_uploaded_mib"].as_integer(), Some(5_200));
         assert_eq!(parsed["textures"]["refresh_ms"].as_float(), Some(4.5));
         assert_eq!(parsed["unimplemented"]["pipelines_gone_without"].as_integer(), Some(36));
+        let serialized = &parsed["pipelines"]["serialized"];
+        for (key, n) in [
+            ("graphics_asked", 30),
+            ("compute_asked", 9),
+            ("made", 3),
+            ("refused_switch_off", 6),
+            ("refused_graphics", 30),
+            ("refused_not_readable", 0),
+            ("refused_bad_parts", 0),
+            ("ran", 120),
+            ("graphics_distinct", 20),
+            ("graphics_same_shaders_made", 17),
+            ("graphics_shaders_made_apart", 0),
+            ("graphics_shader_never_made", 2),
+            ("compute_distinct", 0),
+            ("compute_same_shaders_made", 0),
+            ("compute_shaders_made_apart", 0),
+            ("compute_shader_never_made", 0),
+        ] {
+            assert_eq!(serialized[key].as_integer(), Some(n), "{key}");
+        }
+        assert_eq!(serialized.as_table().map(toml::Table::len), Some(16));
         assert_eq!(parsed["format"].as_integer(), Some(i64::from(FORMAT)));
         assert_eq!(parsed["run"]["ended"].as_str(), Some("title_exited"));
         assert_eq!(

@@ -346,82 +346,192 @@ fn feature_levels(data: *mut c_void) -> HRESULT {
 
 /// Device methods 0x1c8 and 0x218 (`SLOT`): console
 /// `DeserializeGraphicsPipelineStateX` and `DeserializeComputePipelineStateX`.
-/// The upscaler logs "DeserializeComputePipelineStateX FAILED hr=offset ...
-/// falling back to NewBE" for its passes and calls slot 0x58 of the pipeline
-/// it made instead, the matching serialize call ([`object::serialize_calls`]).
 /// Titles call both as `(this, description, interface id, out)`, asking for
-/// `ID3D12PipelineState`, and on success use the returned object. A description
-/// holds no shader container but the parts of one ([`Serialized`]).
-/// shortcut: not implemented: the calls fail with `out` null so the title falls
-/// back to constructing pipelines through the standard path; the census
-/// ([`census_on`]) counts descriptions whose code never came that way. Making
-/// them would take containers built from the parts: an FSPX part for compute
-/// (`victory_shader::native::fspx_program`), for graphics a metadata layout not
-/// known yet. Answering `S_OK` here without creating a pipeline would return
-/// uninitialized stack pointers as objects.
-extern "system" fn unknown_pipeline<const SLOT: usize>(
+/// `ID3D12PipelineState`, and on success use the returned object; on failure
+/// they go on without it (a title makes compute ones the normal way at once,
+/// [`census_on`]'s `followed`). A description holds no shader container but
+/// the console driver's parts of one ([`Serialized`],
+/// `victory_shader::native::serialized`).
+///
+/// A compute description's parts are an FSPX blob's entries: with
+/// [`serialized_pipelines`] on they make a container and the pipeline is made
+/// from it as the normal way makes one (`pipeline::create_serialized_compute`:
+/// shader cache, pipeline library and book included). Otherwise, and for
+/// every graphics description, the call fails with `out` null, counted in
+/// the run report (`[pipelines.serialized]` by why, `pipelines_gone_without`)
+/// and as a method not written (`[[unimplemented.method]]`). The upscaler
+/// logs "DeserializeComputePipelineStateX FAILED ... falling back to NewBE"
+/// for its passes and calls the serialize method instead
+/// ([`object::serialize_calls`]).
+/// shortcut: graphics descriptions are not made: their register block (blend,
+/// depth, rasterizer and target state) and vertex input are not decoded. A
+/// title may make the same pipelines the normal way: the census counts, by
+/// the stages' shader hashes, the refused ones it made with the same shaders
+/// and those with a shader it never gave the normal path. Answering `S_OK`
+/// without creating a pipeline would return uninitialized stack pointers as
+/// objects.
+extern "system" fn deserialize<const SLOT: usize>(
     _: This,
     desc: *const u8,
-    _iid: *const Iid,
+    iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
+    deserialize_as(SLOT == 0x218, serialized_pipelines(), desc, iid, out)
+}
+
+/// `VICTORY_SERIALIZED_PIPELINES=1`: device method 0x218 makes the compute
+/// pipelines it is given as parts ([`deserialize`]), each counted in the run
+/// report's `[pipelines.serialized]` (`made`, and `ran` for its dispatches).
+/// Off (unset or `0`, the default): it refuses them as before
+/// (`refused_switch_off`), and the title makes them the normal way. Graphics
+/// descriptions (0x1c8) are refused either way.
+fn serialized_pipelines() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_SERIALIZED_PIPELINES"))
+}
+
+/// Why a description was refused, as the run report counts it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Refusal {
+    /// A compute one with [`serialized_pipelines`] off.
+    Off,
+    /// A graphics one: never made from parts.
+    Graphics,
+    /// The description or one of its parts did not read as one.
+    Unread,
+    /// The parts made no program.
+    BadParts,
+}
+
+impl Refusal {
+    fn stat(self) -> victory_pipeline::report::Stat {
+        use victory_pipeline::report::Stat;
+        match self {
+            Refusal::Off => Stat::SerializedOff,
+            Refusal::Graphics => Stat::SerializedGraphics,
+            Refusal::Unread => Stat::SerializedUnread,
+            Refusal::BadParts => Stat::SerializedBadParts,
+        }
+    }
+}
+
+/// [`deserialize`] of a compute description (else a graphics one), making
+/// compute ones from their parts if `make`.
+fn deserialize_as(compute: bool, make: bool, desc: *const u8, iid: *const Iid, out: *mut This) -> HRESULT {
     use std::sync::atomic::{AtomicU32, Ordering};
+    use victory_pipeline::report::{Stat, bump};
     static CALLS: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
-    let compute = SLOT == 0x218;
     let calls = CALLS[usize::from(compute)].fetch_add(1, Ordering::Relaxed) + 1;
-    // In the run report as a device method not written yet (under our name of
-    // the interface, as `object::missing` counts them), and as a pipeline the
-    // title went without.
-    victory_pipeline::report::method_missing("device", SLOT as u32);
-    victory_pipeline::report::bump(victory_pipeline::report::Stat::PipelinesGoneWithout);
+    bump(if compute { Stat::SerializedAskedCompute } else { Stat::SerializedAskedGraphics });
     if !out.is_null() {
         // SAFETY: the title's out pointer (a local of its own).
         unsafe { *out = std::ptr::null() };
     }
+    let make = make && compute;
     let log = calls <= 4 || calls.is_power_of_two();
     let census = census_on();
-    if !log && !census {
-        return E_NOTIMPL;
+    let dump = dump_dir();
+    let otherwise = if compute { Refusal::Off } else { Refusal::Graphics };
+    if !log && !census && !make && dump.is_none() {
+        return refuse(compute, otherwise);
     }
-    // With the census, words enough for eight stage slots of a graphics
-    // description (where the memory after it is there), else sixteen as
-    // before.
-    let description = if census { read_words(desc as usize, 40) } else { None }
-        .or_else(|| read_words(desc as usize, 16));
+    // Words enough for the seven stage slots of a graphics description
+    // (where the memory after it is there), else sixteen as before.
+    let description = read_words(desc as usize, 40).or_else(|| read_words(desc as usize, 16));
     let parsed = description.as_deref().and_then(|w| serialized(compute, w));
+    let parts = parsed.as_ref().filter(|_| census || make || dump.is_some()).and_then(read_parts);
+    if let (Some(dir), Some(w), Some(s), Some(p)) = (dump, &description, &parsed, &parts) {
+        dump_description(dir, compute, w, s, p);
+    }
+    let built = make.then(|| match &parts {
+        Some(p) => make_compute(p).map_err(|e| (Refusal::BadParts, e.to_string())),
+        None => Err((Refusal::Unread, "the description or a part of it is not readable".to_owned())),
+    });
+    if let Some(Ok(container)) = &built {
+        let hr = pipeline::create_serialized_compute(container, iid, out);
+        if hr >= 0 {
+            bump(Stat::SerializedMade);
+            if log {
+                tracing::info!(calls, container = container.len(), "a compute pipeline made from a description's parts");
+            }
+            return hr;
+        }
+    }
+    let why = match &built {
+        Some(Err((why, _))) => *why,
+        Some(Ok(_)) => Refusal::BadParts,
+        None => otherwise,
+    };
     #[cfg(windows)]
     if census {
         let root = description.as_ref().map_or(0, |w| w[0]);
-        census_refused(compute, root, parsed.as_ref());
+        census_refused(compute, root, parsed.as_ref(), parts.as_ref());
     }
     if log {
         let first = description.as_ref().and_then(|w| read_words(w[0] as usize, 16));
-        let stages = parsed.as_ref().map(|s| s.stages.clone());
+        let stages: Option<Vec<String>> = parsed.as_ref().map(|s| {
+            let names: &[&str] = if compute { &["CS"] } else { &GRAPHICS_SLOTS };
+            s.stages
+                .iter()
+                .zip(names)
+                .filter_map(|(stage, name)| stage.map(|st| format!("{name} {st:x?}")))
+                .collect()
+        });
+        let error = match &built {
+            Some(Err((_, e))) => e.as_str(),
+            _ => "",
+        };
         tracing::warn!(
-            slot = format_args!("{:#x}", SLOT),
+            slot = format_args!("{:#x}", if compute { 0x218 } else { 0x1c8 }),
             calls,
+            why = ?why,
+            error,
             description = format_args!("{description:x?}"),
             first_points_at = format_args!("{first:x?}"),
-            stages = format_args!("{stages:x?}"),
-            "a pipeline creation method that is not implemented: the title goes without this pipeline"
+            stages = format_args!("{stages:?}"),
+            "a pipeline asked for as parts is refused: the title goes without it this way"
         );
     }
+    refuse(compute, why)
+}
+
+/// Counts a refused description (the run report's `[pipelines.serialized]`,
+/// `pipelines_gone_without`, and a method not written, under our name of the
+/// interface as `object::missing` counts them).
+fn refuse(compute: bool, why: Refusal) -> HRESULT {
+    use victory_pipeline::report::{Stat, bump};
+    victory_pipeline::report::method_missing("device", if compute { 0x218 } else { 0x1c8 });
+    bump(Stat::PipelinesGoneWithout);
+    bump(why.stat());
     E_NOTIMPL
+}
+
+/// The container a compute description's parts make
+/// (`victory_shader::native::serialized::compute_container`).
+fn make_compute(p: &Parts) -> Result<Vec<u8>, victory_shader::ShaderError> {
+    let Some(Some((code, Some(meta)))) = p.stages.first() else {
+        return Err(victory_shader::ShaderError::Malformed("no compute stage with its metadata"));
+    };
+    victory_shader::native::serialized::compute_container(&p.state[0], &p.state[1], code, meta)
 }
 
 /// `n` 64-bit words at `at`, read through the kernel: a description's
 /// pointers are not known to be mapped.
 fn read_words(at: usize, n: usize) -> Option<Vec<u64>> {
+    read_bytes(at as u64, 8 * n as u64).map(|bytes| bytes.as_chunks::<8>().0.iter().map(|c| u64::from_le_bytes(*c)).collect())
+}
+
+/// `size` bytes at `at`, read through the kernel; `None` where they are not
+/// all readable.
+fn read_bytes(at: u64, size: u64) -> Option<Vec<u8>> {
     #[cfg(windows)]
     {
-        let mut bytes = vec![0u8; 8 * n];
-        (at != 0 && crate::host::read_into(at as *const u8, &mut bytes)).then(|| {
-            bytes.as_chunks::<8>().0.iter().map(|c| u64::from_le_bytes(*c)).collect()
-        })
+        let mut bytes = vec![0u8; usize::try_from(size).ok()?];
+        (at != 0 && crate::host::read_into(at as *const u8, &mut bytes)).then_some(bytes)
     }
     #[cfg(not(windows))]
     {
-        let _ = (at, n);
+        let _ = (at, size);
         None
     }
 }
@@ -438,14 +548,19 @@ struct SerializedStage {
 /// What a description given to device method 0x1c8 or 0x218 holds (same
 /// layout across both console profiles). Word 0 is our root signature
 /// (the words it points at are its table, then its blob's `Vec`). Words 1 to 4
-/// are two pointer and size pairs of the pipeline's state; for compute 0x1c
-/// and 0x14 bytes, the sizes of an FSPX part's registers and pipeline
-/// metadata. Then come stage slots of four words: code aligned to 256 bytes,
-/// size (a multiple of 64 bytes), metadata pointer and metadata size. A
-/// compute description has one stage, then two pointers and a 64-bit hash
-/// (words 9 to 11), the next description right after at word 12; graphics
-/// descriptions have stage slots at words 5, 9, and 13+ (empty = four zero
-/// words).
+/// are two pointer and size pairs of the pipeline's state: for compute 0x1c
+/// and 0x14 bytes, an FSPX part's registers and pipeline metadata; for
+/// graphics the driver's register block (0x17c to 0x200 bytes) and the vertex
+/// input (0x50 to 0xbc). Then come stage slots of four words: code aligned to
+/// 256 bytes, size (a multiple of 64 bytes), metadata pointer and metadata
+/// size. A compute description has one stage, then two pointers and a 64-bit
+/// hash (words 9 to 11, the title's own), the next description right after at
+/// word 12; a graphics one has seven slots ([`GRAPHICS_SLOTS`]; empty = four
+/// zero words), the title's own words after them from word 33. Its stage
+/// order shows in what is given: every logged graphics description has a
+/// vertex stage (slot 1, or 2 for a geometry stage), slot 0 is left empty by
+/// one that draws depth alone, and the register block holds the program
+/// registers of the vertex stage first.
 #[derive(Debug, PartialEq, Eq)]
 struct Serialized {
     root: u64,
@@ -457,8 +572,9 @@ struct Serialized {
     hash: Option<u64>,
 }
 
-/// The most stage slots read from a graphics description.
-const STAGE_SLOTS: usize = 8;
+/// A graphics description's stage slots, in order (the last one's stage is
+/// not known: no logged description used it).
+const GRAPHICS_SLOTS: [&str; 7] = ["PS", "VS", "GS", "ES", "HS", "LS", "slot 6"];
 
 /// The description in the words `w` read at it (16 or more), or `None` where
 /// they are not one as described at [`Serialized`]: no root signature, a
@@ -467,7 +583,8 @@ const STAGE_SLOTS: usize = 8;
 /// first group of four words that is neither empty nor a stage: code not at
 /// a 256-byte boundary, of no size, not in whole dwords or of more than 4
 /// MiB, or metadata of no size or of more than 1 MiB (what follows the last
-/// slot, pointers and a hash in a compute one, is none of these).
+/// slot, pointers and a hash in a compute one, is none of these), and seven
+/// at most.
 fn serialized(compute: bool, w: &[u64]) -> Option<Serialized> {
     let at = |i: usize| w.get(i).copied();
     let pair = |i: usize, most: u64| -> Option<(u64, u64)> {
@@ -497,7 +614,7 @@ fn serialized(compute: bool, w: &[u64]) -> Option<Serialized> {
     let stages = if compute {
         vec![Some(slot(5)??)]
     } else {
-        let mut stages: Vec<_> = (0..STAGE_SLOTS).map_while(|k| slot(5 + 4 * k)).collect();
+        let mut stages: Vec<_> = (0..GRAPHICS_SLOTS.len()).map_while(|k| slot(5 + 4 * k)).collect();
         while stages.last() == Some(&None) {
             stages.pop();
         }
@@ -507,6 +624,122 @@ fn serialized(compute: bool, w: &[u64]) -> Option<Serialized> {
         return None;
     }
     Some(Serialized { root, state, stages, hash: if compute { at(11) } else { None } })
+}
+
+/// A description's parts, read ([`read_parts`]).
+#[derive(Debug, PartialEq, Eq)]
+struct Parts {
+    /// The two pieces of state ([`Serialized::state`]).
+    state: [Vec<u8>; 2],
+    /// By slot: each stage's code and its metadata (`None` where the
+    /// description's words read did not reach its size).
+    stages: Vec<Option<(Vec<u8>, Option<Vec<u8>>)>>,
+}
+
+/// The parts `s` names, read through the kernel; `None` if one of them is
+/// not readable.
+fn read_parts(s: &Serialized) -> Option<Parts> {
+    let state = [read_bytes(s.state[0].0, s.state[0].1)?, read_bytes(s.state[1].0, s.state[1].1)?];
+    let stages = s
+        .stages
+        .iter()
+        .map(|stage| {
+            let Some(st) = stage else { return Some(None) };
+            let code = read_bytes(st.code.0, st.code.1)?;
+            let meta = match st.meta {
+                Some((at, size)) => Some(read_bytes(at, size)?),
+                None => None,
+            };
+            Some(Some((code, meta)))
+        })
+        .collect::<Option<_>>()?;
+    Some(Parts { state, stages })
+}
+
+/// The shader hash of each stage of `p`, in slot order
+/// (`victory_shader::native::serialized::StageMeta::shader_hash`); `None`
+/// if a stage's metadata does not name one.
+fn shader_hashes(p: &Parts) -> Option<Vec<[u8; 16]>> {
+    p.stages
+        .iter()
+        .flatten()
+        .map(|(_, meta)| victory_shader::native::serialized::stage_meta(meta.as_deref()?).ok()?.shader_hash())
+        .collect()
+}
+
+/// `VICTORY_SERIALIZED_DUMP=<folder>`: every distinct description given to
+/// device method 0x1c8 or 0x218 is written to the folder once, as read
+/// ([`dump_description`]), so that their layouts can be worked out from many
+/// of them (beside the pipeline book, `VICTORY_PIPELINE_BOOK=1`, which holds
+/// the pipelines the title made the normal way). Off by default. The files
+/// hold the title's own code: they stay on this PC. Written on the title's
+/// creating thread, at most [`DUMP_MOST`] of them.
+fn dump_dir() -> Option<&'static std::path::Path> {
+    static DIR: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        let dir = std::env::var_os("VICTORY_SERIALIZED_DUMP").filter(|d| !d.is_empty())?;
+        Some(std::path::PathBuf::from(dir))
+    })
+    .as_deref()
+}
+
+/// The most descriptions [`dump_dir`] gets.
+const DUMP_MOST: usize = 32_768;
+
+/// The file [`dump_description`] writes: `VSER`, u32 version 1, u32 the
+/// device method (0x1c8 or 0x218), u32 count, then each entry as u32 id, u32
+/// size and its bytes. Id 0 is the description's words as read, 1 and 2 its
+/// two pieces of state, 0x10 + k slot k's code, 0x20 + k its metadata.
+fn dump_bytes(compute: bool, words: &[u64], p: &Parts) -> Vec<u8> {
+    let described: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let mut entries: Vec<(u32, &[u8])> = vec![(0, &described), (1, &p.state[0]), (2, &p.state[1])];
+    for (k, stage) in p.stages.iter().enumerate() {
+        if let Some((code, meta)) = stage {
+            entries.push((0x10 + k as u32, code));
+            if let Some(meta) = meta {
+                entries.push((0x20 + k as u32, meta));
+            }
+        }
+    }
+    let mut file = b"VSER".to_vec();
+    for word in [1, if compute { 0x218 } else { 0x1c8 }, entries.len() as u32] {
+        file.extend_from_slice(&u32::to_le_bytes(word));
+    }
+    for (id, bytes) in entries {
+        file.extend_from_slice(&id.to_le_bytes());
+        file.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+        file.extend_from_slice(bytes);
+    }
+    file
+}
+
+/// Writes the description `s` (its words `w`, its parts `p`) to `dir` as
+/// [`dump_bytes`] lays it out, named by its kind and the BLAKE3 of its parts,
+/// unless one like it was written already.
+fn dump_description(dir: &std::path::Path, compute: bool, w: &[u64], s: &Serialized, p: &Parts) {
+    static WRITTEN: std::sync::Mutex<Option<std::collections::HashSet<[u8; 32]>>> = std::sync::Mutex::new(None);
+    let slots = if compute { 1 } else { GRAPHICS_SLOTS.len() };
+    // The description's own words: the root signature, state, stage slots.
+    let words = &w[..(5 + 4 * slots).min(w.len())];
+    let file = dump_bytes(compute, words, p);
+    // Of the parts alone: the same pipeline under another root signature is
+    // the same description.
+    let key = *blake3::hash(&file[16 + 8 + 8 * words.len()..]).as_bytes();
+    {
+        let mut written = WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+        let written = written.get_or_insert_with(Default::default);
+        if written.len() >= DUMP_MOST || !written.insert(key) {
+            return;
+        }
+        if written.len() == 1 {
+            tracing::info!(folder = %dir.display(), stages = s.stages.len(), "serialized pipelines written to a folder (VICTORY_SERIALIZED_DUMP): the title's own code, keep it on this PC");
+        }
+    }
+    let name = format!("{}-{}.bin", if compute { "compute" } else { "graphics" }, &blake3::Hash::from(key).to_hex()[..16]);
+    let written = std::fs::create_dir_all(dir).and_then(|()| std::fs::write(dir.join(name), file));
+    if let Err(e) = written {
+        tracing::warn!(error = %e, "a serialized pipeline not written (VICTORY_SERIALIZED_DUMP)");
+    }
 }
 
 /// `VICTORY_SERIALIZED_CENSUS=0`: device methods 0x1c8 and 0x218 log as
@@ -521,7 +754,14 @@ fn serialized(compute: bool, w: &[u64]) -> Option<Serialized> {
 /// did, and those of which all did. That a refused one is made the normal
 /// way at once is counted apart (`followed`: on the same thread, with the
 /// same root signature, next), since the upscaler's other compiler may make
-/// other code for the same pass.
+/// other code for the same pass. The stage code a description holds is the
+/// console compiler's for that pipeline, not the container's program, so the
+/// line also counts them by their stages' shader hashes (the `HASH` part of
+/// the container each was compiled from): those the title made the normal
+/// way with the same shaders in one pipeline, those whose shaders all came
+/// apart, and those with a shader that never came (each normal creation's
+/// containers are looked at for their shader hash as it is made); the run
+/// report has these counts too (`[pipelines.serialized]`).
 fn census_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_SERIALIZED_CENSUS").is_none_or(|v| v != "0"))
@@ -534,6 +774,8 @@ struct Refused {
     hash: Option<u64>,
     /// Each stage's code's BLAKE3, in slot order.
     code: Vec<[u8; 32]>,
+    /// Each stage's shader hash, in slot order ([`shader_hashes`]).
+    shaders: Option<Vec<[u8; 16]>>,
 }
 
 /// What the census has seen ([`census_on`]).
@@ -545,6 +787,12 @@ struct Census {
     /// The BLAKE3 of each of those containers and of each console program's
     /// code in them.
     seen: std::collections::HashSet<[u8; 32]>,
+    /// The shader hashes of the containers given to the normal creation
+    /// path (`victory_shader::native::serialized::container_shader_hash`).
+    made_shaders: std::collections::HashSet<[u8; 16]>,
+    /// Of each pipeline made the normal way whose containers all have one,
+    /// its set of shader hashes ([`shader_set`]).
+    made_sets: std::collections::HashSet<[u8; 32]>,
     /// Refused descriptions, by the BLAKE3 of their stages' hashes.
     refused: std::collections::HashMap<[u8; 32], Refused>,
     /// Calls of 0x1c8 and of 0x218.
@@ -610,6 +858,16 @@ fn container_hashes(container: &[u8]) -> Vec<[u8; 32]> {
     hashes
 }
 
+/// A pipeline's shaders as one key: the BLAKE3 of their shader hashes in
+/// order of value (a description's slots and a stream's subobjects come in
+/// different orders).
+fn shader_set(shaders: &[[u8; 16]]) -> [u8; 32] {
+    let mut sorted = shaders.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    *blake3::hash(sorted.as_flattened()).as_bytes()
+}
+
 /// Of the refused descriptions, by kind (graphics, compute): how many, and
 /// how many of them have all of their stages' code in `seen`, some, none.
 fn tally<'a>(
@@ -626,12 +884,53 @@ fn tally<'a>(
     counts
 }
 
+/// Of the refused descriptions, by kind (graphics, compute), by their
+/// stages' shader hashes: how many; those whose shaders the title made the
+/// normal way in one pipeline (`sets`, [`shader_set`]); those whose shaders
+/// all came that way but not together (`shaders`); those with a shader that
+/// never came. The rest have a stage whose shader hash is not known.
+fn tie<'a>(
+    refused: impl IntoIterator<Item = &'a Refused>,
+    shaders: &std::collections::HashSet<[u8; 16]>,
+    sets: &std::collections::HashSet<[u8; 32]>,
+) -> [[u64; 4]; 2] {
+    let mut counts = [[0; 4]; 2];
+    for r in refused {
+        let c = &mut counts[usize::from(r.compute)];
+        c[0] += 1;
+        match &r.shaders {
+            Some(h) if sets.contains(&shader_set(h)) => c[1] += 1,
+            Some(h) if h.iter().all(|h| shaders.contains(h)) => c[2] += 1,
+            Some(_) => c[3] += 1,
+            None => {}
+        }
+    }
+    counts
+}
+
 impl Census {
     fn report(&self) {
+        use victory_pipeline::report::{Stat, set};
         let [graphics, compute] = tally(self.refused.values(), &self.seen);
         let says = |calls: u64, [distinct, all, some, none]: [u64; 4]| {
             format!("{calls} calls, {distinct} distinct: {all} with all their code seen, {some} some, {none} none")
         };
+        let tied = tie(self.refused.values(), &self.made_shaders, &self.made_sets);
+        let by_shader = |[distinct, twin, apart, never]: [u64; 4]| {
+            format!(
+                "{twin} of {distinct} made with the same shaders, {apart} with their shaders made apart, {never} with a shader never made, {} not known",
+                distinct - twin - apart - never
+            )
+        };
+        let stats = [
+            [Stat::SerializedGraphicsDistinct, Stat::SerializedGraphicsTwin, Stat::SerializedGraphicsApart, Stat::SerializedGraphicsNever],
+            [Stat::SerializedComputeDistinct, Stat::SerializedComputeTwin, Stat::SerializedComputeApart, Stat::SerializedComputeNever],
+        ];
+        for (stats, counts) in stats.iter().zip(&tied) {
+            for (stat, n) in stats.iter().zip(counts) {
+                set(*stat, *n);
+            }
+        }
         let mut never: Vec<(&[u8; 32], &Refused)> =
             self.refused.iter().filter(|(_, r)| r.code.iter().all(|h| !self.seen.contains(h))).collect();
         never.sort_by_key(|(key, _)| **key);
@@ -646,6 +945,8 @@ impl Census {
         tracing::info!(
             graphics = %says(self.calls[0], graphics),
             compute = %says(self.calls[1], compute),
+            graphics_by_shader = %by_shader(tied[0]),
+            compute_by_shader = %by_shader(tied[1]),
             never_arrived = graphics[3] + compute[3],
             followed = self.followed,
             unread = self.unread,
@@ -697,27 +998,20 @@ fn census_mailbox() -> Option<&'static std::sync::mpsc::SyncSender<Vec<u8>>> {
         .as_ref()
 }
 
-/// The census of a refused description: its stages' code, read and hashed.
+/// The census of a refused description: its stages' code (read and hashed)
+/// and their shader hashes.
 #[cfg(windows)]
-fn census_refused(compute: bool, root: u64, parsed: Option<&Serialized>) {
+fn census_refused(compute: bool, root: u64, parsed: Option<&Serialized>, parts: Option<&Parts>) {
     FOLLOW.with(|f| f.set(root));
-    let code: Option<Vec<[u8; 32]>> = parsed.and_then(|s| {
-        s.stages
-            .iter()
-            .flatten()
-            .map(|stage| {
-                let (at, size) = stage.code;
-                let mut bytes = vec![0u8; size as usize];
-                crate::host::read_into(at as *const u8, &mut bytes).then(|| *blake3::hash(&bytes).as_bytes())
-            })
-            .collect()
-    });
+    let code: Option<Vec<[u8; 32]>> =
+        parts.map(|p| p.stages.iter().flatten().map(|(code, _)| *blake3::hash(code).as_bytes()).collect());
+    let shaders = parts.and_then(shader_hashes);
     census_mailbox();
     with_census(|c| {
         c.calls[usize::from(compute)] += 1;
         c.last = Some(std::time::Instant::now());
         c.dirty = true;
-        let Some(code) = code else {
+        let Some(code) = code.filter(|c| !c.is_empty()) else {
             c.unread += 1;
             return;
         };
@@ -727,13 +1021,13 @@ fn census_refused(compute: bool, root: u64, parsed: Option<&Serialized>) {
             key.update(h);
         }
         let hash = parsed.and_then(|s| s.hash);
-        c.refused.entry(*key.finalize().as_bytes()).or_insert(Refused { compute, hash, code });
+        c.refused.entry(*key.finalize().as_bytes()).or_insert(Refused { compute, hash, code, shaders });
     });
 }
 
 /// The census of a normal creation: `code` holds each shader's container
 /// (pointer and size; null for a stage left out); new ones are copied to the
-/// census's thread.
+/// census's thread. The shader hashes of all of them are noted at once.
 #[cfg(windows)]
 fn census_created(root: usize, code: &[(usize, usize)]) {
     let followed = root != 0 && FOLLOW.with(|f| f.replace(0)) == root as u64;
@@ -746,6 +1040,11 @@ fn census_created(root: usize, code: &[(usize, usize)]) {
             (bytes, fingerprint(bytes))
         })
         .collect();
+    let shaders: Vec<Option<[u8; 16]>> = containers
+        .iter()
+        .map(|(bytes, _)| victory_shader::native::serialized::container_shader_hash(bytes))
+        .collect();
+    let set = shaders.iter().copied().collect::<Option<Vec<_>>>().filter(|s| !s.is_empty()).map(|s| shader_set(&s));
     let mailbox = census_mailbox();
     let fresh: Vec<&[u8]> = with_census(|c| {
         c.last = Some(std::time::Instant::now());
@@ -753,6 +1052,8 @@ fn census_created(root: usize, code: &[(usize, usize)]) {
             c.followed += 1;
             c.dirty = true;
         }
+        c.made_shaders.extend(shaders.iter().flatten());
+        c.made_sets.extend(set);
         containers.into_iter().filter(|(_, key)| c.looked.insert(*key)).map(|(bytes, _)| bytes).collect()
     });
     if let Some(mailbox) = mailbox {
@@ -941,10 +1242,10 @@ static FUNCTIONS: Table<160> = {
     f[39] = query::create as *const (); // 0x138
     f[41] = signature::create as *const (); // 0x148
     f[48] = queue::create_x as *const (); // 0x180
-    f[57] = unknown_pipeline::<0x1c8> as *const (); // 0x1c8
+    f[57] = deserialize::<0x1c8> as *const (); // 0x1c8
     f[61] = descriptor::create_sampler_x as *const (); // 0x1e8
     f[62] = census_compute_x as *const (); // 0x1f0
-    f[67] = unknown_pipeline::<0x218> as *const (); // 0x218
+    f[67] = deserialize::<0x218> as *const (); // 0x218
     f[69] = object::ignore as *const (); // 0x228 debug error filter
     f[70] = descriptor::create_placed_srv as *const (); // 0x230
     f[71] = descriptor::create_placed_uav as *const (); // 0x238
@@ -1146,15 +1447,269 @@ mod tests {
     fn the_census_counts_descriptions_by_how_much_of_their_code_came() {
         let h = |n: u8| [n; 32];
         let seen: std::collections::HashSet<[u8; 32]> = [h(1), h(2), h(3)].into();
+        let s = |n: u8| [n; 16];
         let refused = [
-            Refused { compute: true, hash: Some(1), code: vec![h(1)] },
-            Refused { compute: true, hash: Some(2), code: vec![h(9)] },
-            Refused { compute: false, hash: None, code: vec![h(2), h(3)] },
-            Refused { compute: false, hash: None, code: vec![h(2), h(8)] },
-            Refused { compute: false, hash: None, code: vec![h(7), h(8)] },
+            Refused { compute: true, hash: Some(1), code: vec![h(1)], shaders: Some(vec![s(1)]) },
+            Refused { compute: true, hash: Some(2), code: vec![h(9)], shaders: None },
+            Refused { compute: false, hash: None, code: vec![h(2), h(3)], shaders: Some(vec![s(2), s(3)]) },
+            Refused { compute: false, hash: None, code: vec![h(2), h(8)], shaders: Some(vec![s(4), s(2)]) },
+            Refused { compute: false, hash: None, code: vec![h(7), h(8)], shaders: Some(vec![s(5), s(9)]) },
         ];
         // How many, then all of their code seen, some, none.
         assert_eq!(tally(&refused, &seen), [[3, 1, 1, 1], [2, 1, 0, 1]]);
+        // By shader hash: the pipelines made the normal way had shaders 1;
+        // 3 and 2 (a stream's order); 4 and 6; 5. A description of 4 and 2
+        // has its shaders made apart, one of 5 and 9 one never made; the
+        // compute one without a hash is not known.
+        let made: std::collections::HashSet<[u8; 16]> = [1, 2, 3, 4, 5, 6].map(s).into();
+        let sets: std::collections::HashSet<[u8; 32]> =
+            [&[s(1)][..], &[s(3), s(2)], &[s(4), s(6)], &[s(5)]].iter().map(|v| shader_set(v)).collect();
+        assert_eq!(tie(&refused, &made, &sets), [[3, 1, 1, 1], [2, 1, 0, 0]]);
+        assert_eq!(shader_set(&[s(2), s(3), s(2)]), shader_set(&[s(3), s(2)]));
+    }
+
+    /// A compute description's parts as the title lays them out: registers,
+    /// pipeline metadata, code at a 256-byte boundary and its metadata, all
+    /// built here (`victory_shader::native::serialized`'s layout): kept
+    /// alive with the description's words.
+    struct ComputeParts {
+        registers: Vec<u8>,
+        pipeline_meta: Vec<u8>,
+        heap: Vec<u8>,
+        code_at: usize,
+        code_len: usize,
+        meta: Vec<u8>,
+        words: [u64; 40],
+    }
+
+    impl ComputeParts {
+        /// `s_endpgm`, padded to 64 bytes as the console's code is; one SRV
+        /// record and the shader hash `hash`.
+        fn new(root: u64, hash: [u8; 16]) -> ComputeParts {
+            let mut registers = vec![0u8; 0x1c];
+            registers[0x0c..0x12].copy_from_slice(&[8, 0, 8, 0, 1, 0]);
+            registers[0x12] = 1 << 4; // wave32
+            registers[0x14..0x18].copy_from_slice(&0x41u32.to_le_bytes());
+            registers[0x18..0x1c].copy_from_slice(&0x0b8cu32.to_le_bytes());
+            let mut heap = vec![0u8; 512];
+            let code_at = heap.as_ptr().align_offset(256);
+            heap[code_at..code_at + 4].copy_from_slice(&victory_shader::native::synth::gfx10::S_ENDPGM.to_le_bytes());
+            let mut meta = Vec::new();
+            for w in [0x403u32, 0x18 + 64 - 0x14, 1, 0, 0] {
+                meta.extend_from_slice(&w.to_le_bytes());
+            }
+            meta.extend_from_slice(&[0x40, 0, 1, 0]);
+            let mut srv = [0u8; 32];
+            srv[0] = 0x41;
+            srv[5] = 3; // a table
+            srv[12] = 3; // t3
+            srv[20] = 8;
+            srv[22] = 1;
+            meta.extend_from_slice(&srv);
+            let mut tag = [0u8; 32];
+            tag[0] = 0x43;
+            tag[4..20].copy_from_slice(&hash);
+            meta.extend_from_slice(&tag);
+            let mut p = ComputeParts {
+                registers,
+                pipeline_meta: vec![9; 0x14],
+                heap,
+                code_at,
+                code_len: 64,
+                meta,
+                words: [0; 40],
+            };
+            p.words[..12].copy_from_slice(&[
+                root,
+                p.registers.as_ptr() as u64,
+                0x1c,
+                p.pipeline_meta.as_ptr() as u64,
+                0x14,
+                p.heap.as_ptr().wrapping_add(p.code_at) as u64,
+                p.code_len as u64,
+                p.meta.as_ptr() as u64,
+                p.meta.len() as u64,
+                1,
+                2,
+                0x7e57_c0de_0218_0001,
+            ]);
+            p
+        }
+
+        fn code(&self) -> &[u8] {
+            &self.heap[self.code_at..self.code_at + self.code_len]
+        }
+    }
+
+    /// Through the description: its parts read as given, and the container
+    /// they make holds them (`compute_container`).
+    #[cfg(windows)]
+    #[test]
+    fn compute_descriptions_read_into_their_parts() {
+        let parts = ComputeParts::new(0x5eed_0001, [3; 16]);
+        let s = serialized(true, &parts.words).unwrap();
+        let read = read_parts(&s).unwrap();
+        assert_eq!(
+            read,
+            Parts {
+                state: [parts.registers.clone(), parts.pipeline_meta.clone()],
+                stages: vec![Some((parts.code().to_vec(), Some(parts.meta.clone())))],
+            }
+        );
+        assert_eq!(shader_hashes(&read), Some(vec![[3; 16]]));
+        let container = make_compute(&read).unwrap();
+        assert_eq!(victory_shader::native::serialized::container_shader_hash(&container), Some([3; 16]));
+        // A part not readable: no parts.
+        let mut gone = parts.words;
+        gone[3] = 0x10;
+        assert_eq!(read_parts(&serialized(true, &gone).unwrap()), None);
+    }
+
+    /// A graphics description's stages by slot (PS, VS), each known by the
+    /// shader hash its metadata's last record holds; refused, with the
+    /// making switch on or not, and counted by the census with its stages'
+    /// shader hashes.
+    #[cfg(windows)]
+    #[test]
+    fn graphics_descriptions_are_refused_with_their_shader_hashes() {
+        let meta = |hash: [u8; 16]| {
+            let mut m = Vec::new();
+            for w in [2u32, 0x30 - 0xc, 16, 0x0000_8440] {
+                m.extend_from_slice(&w.to_le_bytes());
+            }
+            m.resize(0x30, 0);
+            m[0x10] = 0x43;
+            m[0x14..0x24].copy_from_slice(&hash);
+            m
+        };
+        let (ps_meta, vs_meta) = (meta([0x71; 16]), meta([0x72; 16]));
+        let (registers, input) = (vec![1u8; 0x184], vec![2u8; 0xbc]);
+        let mut heap = vec![0u8; 1024];
+        let at = heap.as_ptr().align_offset(256);
+        heap[at..at + 128].fill(0x33);
+        let code = heap.as_ptr().wrapping_add(at) as u64;
+        let mut w = [0u64; 40];
+        w[..13].copy_from_slice(&[
+            0x5eed_01c8,
+            registers.as_ptr() as u64,
+            0x184,
+            input.as_ptr() as u64,
+            0xbc,
+            code,
+            64,
+            ps_meta.as_ptr() as u64,
+            0x30,
+            code + 256,
+            64,
+            vs_meta.as_ptr() as u64,
+            0x30,
+        ]);
+        // The title's own words after the seven slots.
+        w[34] = 0x1500_0000_0000;
+        let s = serialized(false, &w).unwrap();
+        assert_eq!(s.stages.len(), 2);
+        let parts = read_parts(&s).unwrap();
+        assert_eq!(shader_hashes(&parts), Some(vec![[0x71; 16], [0x72; 16]]));
+        let pipeline = guid(0x765a30f3, 0xf624, 0x4c6f, [0xa8, 0x28, 0xac, 0xe9, 0x48, 0x62, 0x24, 0x45]);
+        for make in [false, true] {
+            let mut out = device();
+            assert_eq!(deserialize_as(false, make, w.as_ptr().cast(), &pipeline, &mut out), E_NOTIMPL);
+            assert!(out.is_null());
+        }
+        let ours = with_census(|c| {
+            c.refused.values().find(|r| !r.compute && r.shaders.as_deref() == Some(&[[0x71; 16], [0x72; 16]])).is_some()
+        });
+        assert!(ours, "the census has the description by its shader hashes");
+    }
+
+    /// Through the device's slots, with the making switch on: a compute
+    /// description is made into a pipeline the run report counts (made, and
+    /// its dispatches run), and with a host GPU that runs translated shaders,
+    /// its host pipeline is made; off, or a graphics one, it is refused with
+    /// `out` null.
+    #[cfg(windows)]
+    #[test]
+    fn compute_descriptions_make_pipelines_with_the_switch_on() {
+        use victory_pipeline::report::Stat;
+        let pipeline = guid(0x765a30f3, 0xf624, 0x4c6f, [0xa8, 0x28, 0xac, 0xe9, 0x48, 0x62, 0x24, 0x45]);
+        let parts = ComputeParts::new(0x5eed_0002, [4; 16]);
+        let mut out = device();
+        assert_eq!(deserialize_as(true, false, parts.words.as_ptr().cast(), &pipeline, &mut out), E_NOTIMPL);
+        assert!(out.is_null());
+        assert_eq!(deserialize_as(false, true, parts.words.as_ptr().cast(), &pipeline, &mut out), E_NOTIMPL);
+        assert!(out.is_null());
+        assert_eq!(deserialize_as(true, true, parts.words.as_ptr().cast(), &pipeline, &mut out), S_OK);
+        assert!(!out.is_null());
+        assert!(crate::pipeline::is_serialized(out));
+        // Parts that make no program: refused.
+        let mut bad = ComputeParts::new(0x5eed_0003, [5; 16]);
+        bad.words[2] = 0x18;
+        let mut none = device();
+        assert_eq!(deserialize_as(true, true, bad.words.as_ptr().cast(), &pipeline, &mut none), E_NOTIMPL);
+        assert!(none.is_null());
+        // Its dispatches are counted when they run.
+        let report = victory_pipeline::report::get;
+        let ran = report(Stat::SerializedRan);
+        crate::pipeline::ran(out);
+        crate::pipeline::ran(device());
+        assert!(report(Stat::SerializedRan) > ran);
+        assert!(report(Stat::SerializedMade) >= 1);
+        if translated_shaders_run() {
+            let began = std::time::Instant::now();
+            while crate::pipeline::host_pipeline(out).is_none() {
+                assert!(began.elapsed() < std::time::Duration::from_secs(60), "no host pipeline for the description's parts");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        } else {
+            eprintln!("no host GPU that runs translated shaders: the host pipeline is not checked");
+        }
+        slot::<extern "system" fn(This) -> u32>(out, 0x10)(out);
+    }
+
+    /// Whether the host GPU runs translated shaders (shader model 6.6).
+    #[cfg(windows)]
+    fn translated_shaders_run() -> bool {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D_SHADER_MODEL_6_6, D3D12_FEATURE_DATA_SHADER_MODEL, D3D12_FEATURE_SHADER_MODEL,
+        };
+        let Some(host) = crate::host::host() else { return false };
+        let mut model = D3D12_FEATURE_DATA_SHADER_MODEL { HighestShaderModel: D3D_SHADER_MODEL_6_6 };
+        // SAFETY: a plain query into our structure.
+        let asked = unsafe {
+            host.device.CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, (&raw mut model).cast(), size_of_val(&model) as u32)
+        };
+        asked.is_ok() && model.HighestShaderModel.0 >= D3D_SHADER_MODEL_6_6.0
+    }
+
+    #[test]
+    fn dumped_descriptions_hold_every_part() {
+        let parts = Parts {
+            state: [vec![1; 0x1c], vec![2; 0x14]],
+            stages: vec![None, Some((vec![3; 64], Some(vec![4; 0x30]))), Some((vec![5; 128], None))],
+        };
+        let file = dump_bytes(false, &[7, 8], &parts);
+        let word = |at: usize| u32::from_le_bytes(file[at..at + 4].try_into().unwrap());
+        assert_eq!((&file[..4], word(4), word(8), word(12)), (&b"VSER"[..], 1, 0x1c8, 6));
+        let mut at = 16;
+        let mut entries = Vec::new();
+        while at < file.len() {
+            let (id, size) = (word(at), word(at + 4) as usize);
+            entries.push((id, file[at + 8..at + 8 + size].to_vec()));
+            at += 8 + size;
+        }
+        assert_eq!(at, file.len());
+        let words: Vec<u8> = [7u64, 8].iter().flat_map(|w| w.to_le_bytes()).collect();
+        assert_eq!(
+            entries,
+            [
+                (0, words),
+                (1, vec![1; 0x1c]),
+                (2, vec![2; 0x14]),
+                (0x11, vec![3; 64]),
+                (0x21, vec![4; 0x30]),
+                (0x12, vec![5; 128]),
+            ]
+        );
     }
 
     /// The stream layout of `pipeline`'s test of streams (the title's).
@@ -1218,11 +1773,7 @@ mod tests {
         let mut registers = vec![0u8; 0x1c];
         registers[0x0c..0x12].copy_from_slice(&[64, 0, 1, 0, 1, 0]);
         registers[0x12] = 1 << 4;
-        // Program metadata: its header, then the last record (the hash).
-        let mut metadata = Vec::new();
-        put(&mut metadata, &[0x403, 0x38 - 0x14, code.len() as u32 / 4, 0, 0, 0x40]);
-        metadata.resize(0x38, 0);
-        metadata[0x18] = 0x43;
+        let metadata = fspx_metadata(code.len());
         let first = 0x10 + 3 * 16;
         let mut part = b"FSPX".to_vec();
         let size = (first + registers.len() + code.len() + metadata.len()) as u32;
@@ -1240,6 +1791,22 @@ mod tests {
         put(&mut c, &[part.len() as u32]);
         c.extend_from_slice(&part);
         c
+    }
+
+    /// The shader hash [`fspx_metadata`] names.
+    const FSPX_HASH: [u8; 16] = [0x48; 16];
+
+    /// FSPX program metadata for `code_len` bytes of code: its header, then
+    /// the last record, the shader hash [`FSPX_HASH`].
+    fn fspx_metadata(code_len: usize) -> Vec<u8> {
+        let mut metadata = Vec::new();
+        for w in [0x403u32, 0x38 - 0x14, code_len as u32 / 4, 0, 0, 0x40] {
+            metadata.extend_from_slice(&w.to_le_bytes());
+        }
+        metadata.resize(0x38, 0);
+        metadata[0x18] = 0x43;
+        metadata[0x1c..0x2c].copy_from_slice(&FSPX_HASH);
+        metadata
     }
 
     #[test]
@@ -1264,7 +1831,7 @@ mod tests {
         let mut heap = vec![0u8; 512];
         let at = heap.as_ptr().align_offset(256);
         heap[at..at + 64].copy_from_slice(&code);
-        let (registers, metadata, program) = ([0u8; 0x1c], [0u8; 0x14], [0u8; 0x38]);
+        let (registers, metadata, program) = ([0u8; 0x1c], [0u8; 0x14], fspx_metadata(64));
         let (root, hash) = (0x5eed_0218, 0x7e57_c0de_0000_0218);
         let mut w = [0u64; 40];
         w[..12].copy_from_slice(&[
@@ -1304,6 +1871,12 @@ mod tests {
         }
         let counts = with_census(|c| tally(c.refused.values().filter(|r| r.hash == Some(hash)), &c.seen));
         assert_eq!(counts, [[0; 4], [1, 1, 0, 0]]);
+        // By its shader hash, the same pipeline was made the normal way (its
+        // container's hash is noted as it is made).
+        let tied = with_census(|c| {
+            tie(c.refused.values().filter(|r| r.hash == Some(hash)), &c.made_shaders, &c.made_sets)
+        });
+        assert_eq!(tied, [[0; 4], [1, 1, 0, 0]]);
         slot::<extern "system" fn(This) -> u32>(made, 0x10)(made);
     }
 
