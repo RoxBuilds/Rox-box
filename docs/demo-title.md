@@ -55,8 +55,10 @@ executable for the title's id and storage quota (`MicrosoftGame.config`,
 no quota.
 
 Arguments after `--` are the title's (`--frames <n>`, default 300: five
-seconds at the 60 frames a second it asks for). A small window (64x64) shows
-the frames. The run ends with the demo's lines
+seconds at the 60 frames a second it asks for). `--memory` adds the
+unified-memory scene and its lines (see "Unified memory" below); `--strict`
+with it fails on the scene's known behaviours too. A small window (64x64)
+shows the frames. The run ends with the demo's lines
 
 ```text
 demo title: its DLLs demo_static.dll (imported) and demo_late.dll (LoadLibraryW, GetProcAddress) were each attached once, ...
@@ -232,6 +234,54 @@ buffer of its own and copies the texels into title memory once the list has
 run (`victory-gpu/src/list.rs`, `read_back`; `VICTORY_READ_BACK=0` leaves it
 undone, which the demo then reports).
 
+### Unified memory (`--memory`, `victory-standin/src/scene/unified.rs`)
+
+With `--memory` each frame also runs the unified-memory scene: what a console
+title does with memory both processors share, through the console's memory
+calls it imports from `xmem.dll` (`XMemVirtualAlloc`, `XMemAllocatePhysicalPages`,
+`XMemMapPhysicalPages`, which Rox-box serves). Three translated compute
+programs of our own (`jobs_program`, `gather_program`, `chase_program`, from
+the public encodings) run five more dispatches a frame, then the list writes a
+bottom-of-pipe label. After each frame the title checks, exactly:
+
+- **(a)** a heap of 8 MiB (`CreateHeap`) with one buffer placed over all of it
+  and one raw unordered view over the whole buffer: 64 lanes read the byte they
+  store to from job records the CPU writes into the same buffer, and the value
+  from a constant ring there too (the CPU writes the next frame's slot while the
+  card runs). After the fence the whole buffer must be what the title and the
+  lanes wrote, byte for byte;
+- **(b)** one physical page mapped at two addresses: the CPU writes through the
+  first, a dispatch reads through a buffer at the second;
+- **(c)** the lanes' stores read once the label holds the frame's value (the CPU
+  spins on that memory) and again after the fence;
+- **(d)** a 4 KiB page of that buffer eight lanes store to (even dwords) while
+  the CPU writes its odd dwords and the rest of it, before the fence;
+- **(e)** a buffer and its view over an address whose physical page the title
+  maps anew each frame (two pages in turn), read through the view made once;
+- **(f)** a pointer chase by address (head address in root constants, two
+  pointers, a value) through the title's own committed memory, which no view
+  declares; the leaves move to another page every 32 frames;
+- **(g)** a shader-visible heap in the title's own memory, into which the title
+  copies one record each frame as 32 bytes (from a heap shaders do not see),
+  choosing the buffer a dispatch writes.
+
+Two known behaviours of today's layer are counted and said in the demo's
+lines instead of failing the run (`--strict` fails on them): lanes of the chase
+that read 0 from a page the card reached for the first time (an access lost,
+`victory-gpu/src/memory.rs`), and lanes that followed a pointer from an older
+copy of a page reached by address (such pages are brought up to date only in
+turn, over many frames). A label seen before the stores behind it would be
+counted the same way ((c), `label_early`). Every other difference ends the run
+with `demo title failed: frame <n>: (<part>) ...`. With `VICTORY_SYNC_CHECK=1`
+the layer also checks, at each moment with nothing in the air, that every host
+copy of title memory is the title's bytes, and the report's `[memory.sync]`
+says what it found ([run-report.md](run-report.md)).
+
+On a graphics card with an empty cache the first frame's pipelines may not be
+made within the layer's wait budget (500 ms), and that frame's dispatches are
+left out; give it `VICTORY_PIPELINE_WAIT_MS=20000` for the first run (the
+demo's base scene fails the same way there).
+
 ### The end with everything alive (`--alive`)
 
 With `--alive` and one of `--return`, `--exit` or `--exit-process`, two more
@@ -314,7 +364,10 @@ process's end), both DLLs mapped as the title's with every import bound, no
 of 10 frames end through `--exit-process 5`, `--return 7` and `--exit 9`, and
 three more the same with `--alive`: each must end `victory run` with that
 code, say the same lines, leave no crash log and a report that says
-`title_exited` with the code. Like the self-test's, they are skipped where
+`title_exited` with the code. One more runs the unified-memory scene
+(`--frames 40 --memory`) with `VICTORY_SYNC_CHECK=1`: its lines, and a report
+whose `[memory.sync]` has the check's looks and `check_disagreements = 0`, and
+whose `[memory.map]` has the walk of the address space. Like the self-test's, they are skipped where
 there is no Direct3D 12 device at all: `victory run --execute` then exits
 with code 3.
 

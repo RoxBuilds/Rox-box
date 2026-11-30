@@ -646,6 +646,7 @@ mod cuts {
         }
         let lanes: u64 = cut.iter().map(|&(_, n)| u64::from(n)).sum();
         let all = ALL.fetch_add(lanes, Ordering::Relaxed) + lanes;
+        crate::runreport::sync(&[(victory_pipeline::report::Figure::SyncLoopCutLanes, lanes)]);
         tracing::info!("{}", line(&cut, lanes, all, named));
     }
 
@@ -654,6 +655,7 @@ mod cuts {
         let cut = take();
         let lanes: u64 = cut.iter().map(|&(_, n)| u64::from(n)).sum();
         let all = ALL.fetch_add(lanes, Ordering::Relaxed) + lanes;
+        crate::runreport::sync(&[(victory_pipeline::report::Figure::SyncLoopCutLanes, lanes)]);
         let counted = if victory_shader::emit::loop_cuts() { "" } else { " (not counted: VICTORY_LOOP_CUTS=0)" };
         tracing::info!("compute lanes that left their program at the loop limit (VICTORY_LOOP_CUTS), since the start: {all}{counted}");
     }

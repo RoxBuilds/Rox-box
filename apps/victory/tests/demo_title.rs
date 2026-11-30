@@ -187,6 +187,11 @@ impl Ran {
 /// with temporary folders, no config file and no other `VICTORY_*` variable;
 /// `None` where there is no Direct3D 12 device at all.
 fn run_demo(what: &str, args: &[&str]) -> Option<Ran> {
+    run_demo_with(what, args, &[])
+}
+
+/// [`run_demo`] with the `VICTORY_*` variables `switches` set too.
+fn run_demo_with(what: &str, args: &[&str], switches: &[(&str, &str)]) -> Option<Ran> {
     let built = build_demo();
     let root = scratch(what);
     let (game, cache, data) = (root.join("game"), root.join("cache"), root.join("data"));
@@ -220,6 +225,7 @@ fn run_demo(what: &str, args: &[&str]) -> Option<Ran> {
         .env("VICTORY_CACHE_DIR", &cache)
         .env("VICTORY_DATA_DIR", &data)
         .env("VICTORY_D3D12_WARP", "1")
+        .envs(switches.iter().copied())
         .current_dir(&root);
     let (out, err) = (root.join("stdout.txt"), root.join("stderr.txt"));
     run.stdout(Stdio::from(std::fs::File::create(&out).unwrap()))
@@ -381,6 +387,32 @@ fn a_title_that_calls_exit_ends_the_run_with_its_code() {
     };
     ran.finished(FEW);
     ran.exited_with(9);
+    let _ = std::fs::remove_dir_all(&ran.root);
+}
+
+/// The unified-memory scene (`--memory`, `victory_standin::scene::unified`),
+/// with the standing check on (`VICTORY_SYNC_CHECK=1`): every part held in
+/// every frame, the chase but for its known lost and stale lanes (counted
+/// and said); the report has `[memory.sync]` with the check's looks and no
+/// disagreement, and `[memory.map]` the walk of the address space.
+#[test]
+fn the_unified_memory_scene_holds_with_the_standing_check_on() {
+    let frames = FRAMES.to_string();
+    let Some(ran) = run_demo_with("memory", &["--frames", &frames, "--memory"], &[("VICTORY_SYNC_CHECK", "1")]) else {
+        return;
+    };
+    assert!(ran.status.success(), "the run failed ({:?}):\n{}", ran.status, ran.tail());
+    ran.finished(FRAMES);
+    ran.exited_with(0);
+    ran.said("demo title: unified memory: (a) the whole-heap view's stores at the job records' offsets");
+    ran.said("demo title: unified memory: (c) the stores read after the label written behind them matched");
+    ran.said("demo title: unified memory: (f) the pointer chase matched but for");
+    assert_eq!(ran.int("memory.sync", "frames"), i64::from(FRAMES), "{}", ran.text);
+    assert!(ran.int("memory.sync", "check_looks") > 0, "{}", ran.text);
+    assert_eq!(ran.int("memory.sync", "check_disagreements"), 0, "{}", ran.text);
+    // (The once-a-second figures leave the run's last part of a second out.)
+    assert!(ran.float("memory.sync", "back_declared_mib") > 0.0, "{}", ran.text);
+    assert!(ran.int("memory.map", "walk_regions") > 0, "{}", ran.text);
     let _ = std::fs::remove_dir_all(&ran.root);
 }
 

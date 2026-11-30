@@ -68,8 +68,15 @@ use std::time::{Duration, Instant};
 /// `card_over_budget_mib_mean_when_over`), `[memory.fit]` (what the card's
 /// fit cut and held back), and to `[memory.map]` the bytes of host copies in
 /// blocks of textures (`card_textures_in_blocks_mib`) and the card's use no
-/// category names (`card_not_named_mib`).
-pub const FORMAT: u32 = 9;
+/// category names (`card_not_named_mib`). 10 adds `[memory.sync]` and
+/// `[memory.sync.steady]` (how title memory and the host's copies of it were
+/// kept alike, by mechanism, per frame; holes and cut loops; the host's bytes
+/// per title byte; the standing check's disagreements, `VICTORY_SYNC_CHECK`),
+/// and to `[memory.map]` the CPU sides of sparse windows
+/// (`sparse_window_cpu_sides_mib`, counted nowhere before) and the process's
+/// committed address space by what holds it (`walk_*`: the system's own walk
+/// of it).
+pub const FORMAT: u32 = 10;
 /// Reports kept in the folder: the newest, this one included.
 pub const KEEP: usize = 20;
 /// How often the helper thread writes the report while the run goes on.
@@ -992,6 +999,37 @@ pub enum Figure {
     PreparingSnapshotsUs,
     PreparingCardCopiesUs,
     PreparingHeapsUs,
+    /// `[memory.sync]`, from the GPU side's once-a-second lines (and once a
+    /// frame where a counter is taken per frame). CPU to card: bytes sent up
+    /// to copies in the card's memory; heap pages' bytes read to find
+    /// descriptor records the title copied as bytes, and the records found
+    /// new; title memory by address: 4 KiB pieces looked at, bytes changed;
+    /// title memory changed under shader writes: pages compared, bytes put.
+    SyncUpCardSidesBytes,
+    SyncUpHeapReadBytes,
+    SyncUpHeapRecords,
+    SyncUpByAddressPieces,
+    SyncUpByAddressBytes,
+    SyncUpUnderWritesPages,
+    SyncUpUnderWritesBytes,
+    /// Card to CPU: shader writes declared (bytes); looked for on the CPU,
+    /// bytes snapshotted and compared; on the card, 64 KiB pieces compared
+    /// and bytes fetched; landings: 4 KiB pages merged, of them those with a
+    /// new byte, dwords put.
+    SyncBackDeclaredBytes,
+    SyncBackSnapshotBytes,
+    SyncBackComparedBytes,
+    SyncBackCardPieces,
+    SyncBackCardFetchedBytes,
+    SyncLandPages,
+    SyncLandNewPages,
+    SyncLandDwords,
+    /// Holes and cuts: pages shaders reached by address that had no copy
+    /// (each such access read 0 or was dropped), ranges asked for with no
+    /// host copy, compute lanes cut at the loop limit.
+    SyncByAddressNoCopy,
+    SyncNoHostCopy,
+    SyncLoopCutLanes,
     /// Fed by [`present`]: frames between two presents, and the draws and
     /// dispatches left out in them.
     Intervals,
@@ -2427,10 +2465,14 @@ pub enum Part {
     /// Of [`Part::CardTextures`], what lies in blocks of textures (which give
     /// the card nothing back until a whole block is empty), on the card.
     CardTexturesInBlocks,
+    /// The CPU sides of sparse windows of title memory: the tiles of their
+    /// reservations committed (in no other category; the windows' part above
+    /// leaves sparse ones out, and their card tiles are beside).
+    SparseWindowSides,
 }
 
 impl Part {
-    pub const ALL: [Part; 26] = [
+    pub const ALL: [Part; 27] = [
         Part::TitleCommitted,
         Part::TitleDefaultBlocks,
         Part::TitleBufferCopies,
@@ -2457,6 +2499,7 @@ impl Part {
         Part::CardTextureBlocksFree,
         Part::HostListsIdle,
         Part::CardTexturesInBlocks,
+        Part::SparseWindowSides,
     ];
 
     /// The key the report writes it under (MiB for bytes, else a count).
@@ -2488,6 +2531,7 @@ impl Part {
             Part::CardTextureBlocksFree => "card_texture_blocks_free_mib",
             Part::HostListsIdle => "host_lists_idle",
             Part::CardTexturesInBlocks => "card_textures_in_blocks_mib",
+            Part::SparseWindowSides => "sparse_window_cpu_sides_mib",
         }
     }
 
@@ -2505,7 +2549,8 @@ impl Part {
             | Part::ViewTable
             | Part::ShaderContainers
             | Part::ShaderTranslations
-            | Part::PipelineLibrary => PartKind::Private,
+            | Part::PipelineLibrary
+            | Part::SparseWindowSides => PartKind::Private,
             Part::CardInUse | Part::HostListsDriver => PartKind::Charged,
             Part::HostListsAlive | Part::HostListsIdle => PartKind::Count,
             _ => PartKind::Beside,
@@ -2624,9 +2669,88 @@ fn map_take() -> MapSnapshot {
     m
 }
 
+/// The walk of the address space in `[memory.map]` (the GPU side's
+/// `memwalk`, sampled with the map): its keys in the order it gives them,
+/// and whether each is bytes. The title's part is left out when its table
+/// was in use.
+pub const WALK_KEYS: [(&str, bool); 28] = [
+    ("walk_us", false),
+    ("walk_regions", false),
+    ("walk_private_commit_mib", true),
+    ("walk_private_working_set_mib", true),
+    ("walk_working_set_mib", true),
+    ("walk_shared_commit_mib", true),
+    ("walk_private_in_address_space_mib", true),
+    ("walk_private_outside_address_space_mib", true),
+    ("walk_image_committed_mib", true),
+    ("walk_mapped_committed_mib", true),
+    ("walk_title_mib", true),
+    ("walk_cpu_sides_of_copies_mib", true),
+    ("walk_sparse_window_sides_mib", true),
+    ("walk_title_resources_ours_mib", true),
+    ("walk_stacks_mib", true),
+    ("walk_other_private_mib", true),
+    ("walk_process_heaps_mib", true),
+    ("walk_other_under_64k_mib", true),
+    ("walk_other_64k_to_1m_mib", true),
+    ("walk_other_1m_to_4m_mib", true),
+    ("walk_other_4m_mib", true),
+    ("walk_other_4m_to_64m_mib", true),
+    ("walk_other_64m_to_256m_mib", true),
+    ("walk_other_256m_and_over_mib", true),
+    ("walk_other_allocations", false),
+    ("walk_card_local_usage_mib", true),
+    ("walk_card_non_local_usage_mib", true),
+    ("walk_host_pipelines", false),
+];
+
+static WALK: [AtomicU64; WALK_KEYS.len()] = [const { AtomicU64::new(NOT_KNOWN) }; WALK_KEYS.len()];
+
+/// The walk found `values` ([`WALK_KEYS`]' order; `u64::MAX` for one: not
+/// known this time, the last figure given stands).
+pub fn walk_set(values: [u64; WALK_KEYS.len()]) {
+    for (at, v) in WALK.iter().zip(values) {
+        if v != u64::MAX {
+            at.store(v.min(NOT_KNOWN - 1), Relaxed);
+        }
+    }
+}
+
+fn walk_take() -> Option<[u64; WALK_KEYS.len()]> {
+    let v: [u64; WALK_KEYS.len()] = std::array::from_fn(|i| WALK[i].load(Relaxed));
+    (v[1] != NOT_KNOWN).then_some(v)
+}
+
+/// The walk's keys of `[memory.map]`, if a walk was given: what the system
+/// says of the same private commit, and how much of what lies outside the
+/// address space the card's two memory groups account for.
+fn memory_walk(d: &mut Doc, walk: Option<[u64; WALK_KEYS.len()]>) {
+    let Some(v) = walk else { return };
+    let mib = |b: u64| (b + (1 << 19)) >> 20;
+    d.comment("the system's walk of the address space when the report is written (VICTORY_MEMORY_WALK=0: none): its");
+    d.comment("cost (us) and regions; the process's counters (PROCESS_MEMORY_COUNTERS_EX2: private commit, private and whole");
+    d.comment("working set, the commit of sections it shares, the title's page pool among them); the committed private bytes in the");
+    d.comment("address space and the rest of the private commit, in no region (charged for memory the process does not map: the");
+    d.comment("graphics allocations); committed images and views; the private bytes by whose they are: the title's");
+    d.comment("committed ranges, CPU sides of copies, sparse windows' sides, title resources' memory of ours, stacks, the");
+    d.comment("rest (of it, the process heaps, which hold our own objects and the driver's small ones), the rest by the size");
+    d.comment("of the allocation it lies in and how many allocations; the card's memory groups in use (its own, the PC's it");
+    d.comment("shares) and the pipelines made on the host, whose driver objects no API measures");
+    for (&(key, bytes), n) in WALK_KEYS.iter().zip(v) {
+        if n != NOT_KNOWN {
+            d.int(key, if bytes { mib(n) } else { n });
+        }
+    }
+    let [outside, local, shared] = [7, 25, 26].map(|i| v[i]);
+    if ![outside, local, shared].contains(&NOT_KNOWN) {
+        d.comment("the private commit outside the address space less the card's two memory groups in use");
+        d.int("walk_outside_less_card_groups_mib", mib(outside.saturating_sub(local.saturating_add(shared))));
+    }
+}
+
 /// `[memory.map]` and `[memory.map.peak]`: MiB, every part known, and the
 /// totals.
-fn memory_map(d: &mut Doc, m: &MapSnapshot) {
+fn memory_map(d: &mut Doc, m: &MapSnapshot, walk: Option<[u64; WALK_KEYS.len()]>) {
     let mib = |b: u64| (b + (1 << 19)) >> 20;
     let value = |part: Part, n: u64| match part.kind() {
         PartKind::Count => n,
@@ -2666,6 +2790,7 @@ fn memory_map(d: &mut Doc, m: &MapSnapshot) {
             d.int("card_not_named_mib", mib(rest));
         }
     }
+    memory_walk(d, walk);
     d.table("memory.map.peak");
     d.comment("the most each category held when a report was written (a report is written every 30 s and at the end)");
     d.int("accounted_total_mib", mib(m.peak_total));
@@ -2772,6 +2897,166 @@ fn view_copies(d: &mut Doc, v: Option<[u64; 4]>) {
     d.comment("the blocks they are cut from now, and their MiB");
     d.int("blocks", blocks);
     d.int("blocks_mib", (bytes + (1 << 19)) >> 20);
+}
+
+// ---------------------------------------------------------------------------
+// How title memory and the host's copies of it were kept alike
+// (`[memory.sync]`, `[memory.sync.steady]`): the GPU side's own counters of
+// each mechanism, given as its lines take them ([`Figure`]'s `Sync*`, beside
+// the write watch's and the frame line's own), per frame; the host's bytes
+// per title byte from the memory map; and the standing check's findings
+// (`VICTORY_SYNC_CHECK`, [`sync_check_set`]).
+
+/// The keys of the standing check's numbers, in the order the GPU side
+/// gives them (`host::upcheck`), and whether each is bytes.
+pub const SYNC_CHECK_KEYS: [(&str, bool); 10] = [
+    ("check_looks", false),
+    ("check_looks_skipped", false),
+    ("check_copies_compared_mib", true),
+    ("check_copies_disagreeing_words", false),
+    ("check_card_sides_compared_mib", true),
+    ("check_card_sides_disagreeing_words", false),
+    ("check_by_address_pages_compared", false),
+    ("check_by_address_disagreeing_words", false),
+    ("check_by_address_pages_behind", false),
+    ("check_disagreements", false),
+];
+
+static SYNC_CHECK: [AtomicU64; SYNC_CHECK_KEYS.len()] = [const { AtomicU64::new(0) }; SYNC_CHECK_KEYS.len()];
+static SYNC_CHECK_GIVEN: AtomicBool = AtomicBool::new(false);
+
+/// The standing check's numbers since the start, in [`SYNC_CHECK_KEYS`]'
+/// order; `None`: the check is off, and its keys are left out.
+pub fn sync_check_set(counts: Option<[u64; SYNC_CHECK_KEYS.len()]>) {
+    let Some(counts) = counts else { return };
+    for (at, n) in SYNC_CHECK.iter().zip(counts) {
+        at.store(n, Relaxed);
+    }
+    SYNC_CHECK_GIVEN.store(true, Relaxed);
+}
+
+fn sync_check_take() -> Option<[u64; SYNC_CHECK_KEYS.len()]> {
+    SYNC_CHECK_GIVEN.load(Relaxed).then(|| std::array::from_fn(|i| SYNC_CHECK[i].load(Relaxed)))
+}
+
+/// `[memory.sync]`'s per-frame keys: (key, figure, bytes in a unit of it).
+/// A figure of bytes is said in MiB.
+const SYNC_UP: [(&str, Figure, f64); 11] = [
+    ("up_write_watch_asked_mib", Figure::WriteWatchKib, 1024.0),
+    ("up_write_watch_found_mib", Figure::WriteWatchPages, 4096.0),
+    ("up_buffer_copies_mib", Figure::CopiesUpBytes, 1.0),
+    ("up_card_sides_mib", Figure::SyncUpCardSidesBytes, 1.0),
+    ("up_textures_mib", Figure::TextureRefreshBytes, 1.0),
+    ("up_heap_records_read_mib", Figure::SyncUpHeapReadBytes, 1.0),
+    ("up_heap_records_changed_mib", Figure::SyncUpHeapRecords, 32.0),
+    ("up_by_address_looked_mib", Figure::SyncUpByAddressPieces, 4096.0),
+    ("up_by_address_changed_mib", Figure::SyncUpByAddressBytes, 1.0),
+    ("up_under_shader_writes_looked_mib", Figure::SyncUpUnderWritesPages, 4096.0),
+    ("up_under_shader_writes_put_mib", Figure::SyncUpUnderWritesBytes, 1.0),
+];
+const SYNC_BACK: [(&str, Figure, f64); 9] = [
+    ("back_declared_mib", Figure::SyncBackDeclaredBytes, 1.0),
+    ("back_cpu_snapshot_mib", Figure::SyncBackSnapshotBytes, 1.0),
+    ("back_cpu_compared_mib", Figure::SyncBackComparedBytes, 1.0),
+    ("back_card_compared_mib", Figure::SyncBackCardPieces, 65536.0),
+    ("back_card_fetched_mib", Figure::SyncBackCardFetchedBytes, 1.0),
+    ("back_landing_looked_mib", Figure::SyncLandPages, 4096.0),
+    ("back_landing_changed_mib", Figure::SyncLandNewPages, 4096.0),
+    ("back_landing_put_mib", Figure::SyncLandDwords, 4.0),
+    ("back_written_mib", Figure::CopyBackBytes, 1.0),
+];
+/// Counts, per frame.
+const SYNC_HOLES: [(&str, Figure); 4] = [
+    ("landed_pages", Figure::SyncLandNewPages),
+    ("by_address_pages_no_copy", Figure::SyncByAddressNoCopy),
+    ("ranges_no_host_copy", Figure::SyncNoHostCopy),
+    ("loop_cut_lanes", Figure::SyncLoopCutLanes),
+];
+
+/// The per-frame keys of `[memory.sync]` of the figures `f`.
+fn memory_sync_frames(d: &mut Doc, f: &[u64; FIGS]) {
+    let frames = f[Figure::Frames as usize].max(1) as f64;
+    d.int("frames", f[Figure::Frames as usize]);
+    d.comment("CPU to card, by mechanism: what was looked at to find what the title changed, and what was found");
+    d.comment("changed and sent (the write watch's askings, the copies' refreshes, sends to copies in the card's memory,");
+    d.comment("texture refreshes, descriptor records copied as bytes, title memory by address, changes under shader writes)");
+    for (key, figure, unit) in SYNC_UP {
+        d.float(key, f[figure as usize] as f64 * unit / (1u64 << 20) as f64 / frames);
+    }
+    d.comment("card to CPU: what shaders were declared to write, what was looked at on the CPU and on the card to find");
+    d.comment("what they wrote, what landings merged and found new, and what went into title memory");
+    for (key, figure, unit) in SYNC_BACK {
+        d.float(key, f[figure as usize] as f64 * unit / (1u64 << 20) as f64 / frames);
+    }
+    d.comment("pages a landing found a new byte in; pages shaders reached by address with no copy (each such access");
+    d.comment("read 0 or was dropped); ranges asked for with no host copy; compute lanes cut at the loop limit");
+    for (key, figure) in SYNC_HOLES {
+        d.float(key, f[figure as usize] as f64 / frames);
+    }
+}
+
+/// The host's copies of title memory and the title memory they copy, from
+/// the memory map (bytes; `None` while the title's part is not known).
+fn host_per_title(m: &MapSnapshot) -> Option<(u64, u64)> {
+    let known = |p: Part| Some(m.now[p as usize]).filter(|&n| n != NOT_KNOWN);
+    let title = known(Part::TitleCommitted)?
+        .saturating_add(known(Part::TitlePagePool).unwrap_or(0))
+        .saturating_add(known(Part::TitleDefaultBlocks).unwrap_or(0));
+    let copies = [
+        Part::TitleBufferCopies,
+        Part::Windows,
+        Part::SnapshotBuffers,
+        Part::TextureStaging,
+        Part::CardBufferCopies,
+        Part::CardSparseTiles,
+        Part::CardTextures,
+    ]
+    .into_iter()
+    .filter_map(known)
+    .fold(0, u64::saturating_add);
+    Some((copies, title))
+}
+
+/// `[memory.sync]` and `[memory.sync.steady]`.
+fn memory_sync(
+    d: &mut Doc,
+    figures: &[u64; FIGS],
+    steady: Option<&Steady>,
+    map: &MapSnapshot,
+    check: Option<[u64; SYNC_CHECK_KEYS.len()]>,
+) {
+    let mib = |b: u64| (b + (1 << 19)) >> 20;
+    d.table("memory.sync");
+    d.comment("how title memory and the host's copies of it were kept alike: per frame of the frame meter, whole run");
+    d.comment("here ([memory.sync.steady]: the steady state, as [frame_time.steady]); MiB of 2^20 bytes, figures taken by");
+    d.comment("the log's once-a-second lines (the run's last part of a second is left out of some)");
+    memory_sync_frames(d, figures);
+    d.comment("whole run: pages landings found a new byte in, pages reached by address with no copy, lanes cut");
+    d.int("landed_pages_total", figures[Figure::SyncLandNewPages as usize]);
+    d.int("by_address_pages_no_copy_total", figures[Figure::SyncByAddressNoCopy as usize]);
+    d.int("loop_cut_lanes_total", figures[Figure::SyncLoopCutLanes as usize]);
+    if let Some((copies, title)) = host_per_title(map) {
+        d.comment("the host's copies of title memory (of buffers, windows, snapshots, staging, card sides, sparse tiles,");
+        d.comment("textures; [memory.map]) per byte of title memory (committed, the page pool, default blocks), when written");
+        d.int("host_copies_mib", mib(copies));
+        d.int("title_memory_mib", mib(title));
+        d.float("host_bytes_per_title_byte", copies as f64 / title.max(1) as f64);
+    }
+    if let Some(v) = check {
+        d.comment("the standing check (VICTORY_SYNC_CHECK) at moments with nothing in the air, since the start: looks made and");
+        d.comment("skipped; of the host copies' pages the change tracking holds for unchanged, MiB compared with title memory and");
+        d.comment("words that differ; of the copies in the card's memory, MiB compared with their CPU sides and words that differ;");
+        d.comment("of title memory by address, pages compared, words that differ on pages unchanged since taken, and pages behind");
+        d.comment("(written since taken, not taken yet); disagreements: the differing words of the three");
+        for (&(key, bytes), n) in SYNC_CHECK_KEYS.iter().zip(v) {
+            d.int(key, if bytes { mib(n) } else { n });
+        }
+    }
+    d.table("memory.sync.steady");
+    match steady {
+        Some(steady) => memory_sync_frames(d, &steady.figures),
+        None => d.comment("none (see [frame_time.steady])"),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3532,8 +3817,9 @@ fn run_sections(d: &mut Doc, s: &Snapshot) {
 
     memory_fit(d, card_fit_take());
     memory_views(d, s);
-    memory_map(d, &s.map);
+    memory_map(d, &s.map, walk_take());
     view_copies(d, view_copies_take());
+    memory_sync(d, &s.figures, s.steady.as_ref(), &s.map, sync_check_take());
 
     d.table("textures");
     d.comment("textures picked by index (from the view heap by shaders), since the start");
@@ -3761,7 +4047,7 @@ mod tests {
 
     fn rendered_map(m: &MapSnapshot) -> toml::Table {
         let mut d = Doc { out: String::new(), host: false };
-        memory_map(&mut d, m);
+        memory_map(&mut d, m, None);
         let table: toml::Table = toml::from_str(&d.out).unwrap_or_else(|e| panic!("{e}
 {}", d.out));
         table["memory"].as_table().expect("a table").clone()
@@ -4914,6 +5200,76 @@ mod tests {
         assert_eq!(fit["held_in_blocks_mib"].as_integer(), Some(900));
         assert_eq!(fit["refused"].as_integer(), Some(7));
         assert_eq!(fit["made_at_fit_side"].as_integer(), Some(0));
+    }
+
+    /// `[memory.sync]` says each mechanism's figures per frame, the run's
+    /// totals, the host's bytes per title byte once the title's part is
+    /// known, and the standing check's numbers only when it is on.
+    #[test]
+    fn the_sync_section_says_its_figures_per_frame() {
+        let mut figures = [0u64; FIGS];
+        figures[Figure::Frames as usize] = 100;
+        figures[Figure::WriteWatchKib as usize] = 100 * 1024 * 50;
+        figures[Figure::SyncBackDeclaredBytes as usize] = 100 * 8 * MIB;
+        figures[Figure::SyncBackCardPieces as usize] = 100 * 32;
+        figures[Figure::SyncLandNewPages as usize] = 6_000;
+        figures[Figure::SyncLoopCutLanes as usize] = 40;
+        let mut map = MapSnapshot::default();
+        let render = |map: &MapSnapshot, check| {
+            let mut d = Doc { out: String::new(), host: false };
+            memory_sync(&mut d, &figures, None, map, check);
+            let table: toml::Table = toml::from_str(&d.out).unwrap_or_else(|e| panic!("{e}
+{}", d.out));
+            table["memory"].as_table().expect("a table").clone()
+        };
+        let m = render(&map, None);
+        let sync = m["sync"].as_table().expect("[memory.sync]");
+        assert_eq!(sync["frames"].as_integer(), Some(100));
+        assert_eq!(sync["up_write_watch_asked_mib"].as_float(), Some(50.0));
+        assert_eq!(sync["back_declared_mib"].as_float(), Some(8.0));
+        assert_eq!(sync["back_card_compared_mib"].as_float(), Some(2.0));
+        assert_eq!(sync["landed_pages"].as_float(), Some(60.0));
+        assert_eq!(sync["landed_pages_total"].as_integer(), Some(6_000));
+        assert_eq!(sync["loop_cut_lanes_total"].as_integer(), Some(40));
+        assert!(sync.get("host_bytes_per_title_byte").is_none());
+        assert!(sync.get("check_looks").is_none());
+        assert!(m["sync"]["steady"].as_table().is_some_and(|t| t.is_empty()));
+        map.now[Part::TitleCommitted as usize] = 1_000 * MIB;
+        map.now[Part::TitlePagePool as usize] = 1_000 * MIB;
+        map.now[Part::TitleBufferCopies as usize] = 3_000 * MIB;
+        map.now[Part::CardTextures as usize] = 1_000 * MIB;
+        let mut check = [0u64; SYNC_CHECK_KEYS.len()];
+        check[0] = 12;
+        check[2] = 640 * MIB;
+        let m = render(&map, Some(check));
+        let sync = m["sync"].as_table().expect("[memory.sync]");
+        assert_eq!(sync["host_bytes_per_title_byte"].as_float(), Some(2.0));
+        assert_eq!(sync["check_looks"].as_integer(), Some(12));
+        assert_eq!(sync["check_copies_compared_mib"].as_integer(), Some(640));
+        assert_eq!(sync["check_disagreements"].as_integer(), Some(0));
+    }
+
+    /// The walk's keys are in `[memory.map]` once a walk was given, with what
+    /// lies outside the address space less the card's groups.
+    #[test]
+    fn the_walk_is_in_the_memory_map() {
+        let mut d = Doc { out: String::new(), host: false };
+        memory_walk(&mut d, None);
+        assert!(d.out.is_empty());
+        let mut v = [NOT_KNOWN; WALK_KEYS.len()];
+        v[1] = 900;
+        v[7] = 6_000 * MIB;
+        v[25] = 4_000 * MIB;
+        v[26] = 1_500 * MIB;
+        d.table("memory.map");
+        memory_walk(&mut d, Some(v));
+        let table: toml::Table = toml::from_str(&d.out).unwrap_or_else(|e| panic!("{e}
+{}", d.out));
+        let map = table["memory"]["map"].as_table().expect("a table");
+        assert_eq!(map["walk_regions"].as_integer(), Some(900));
+        assert_eq!(map["walk_private_outside_address_space_mib"].as_integer(), Some(6_000));
+        assert_eq!(map["walk_outside_less_card_groups_mib"].as_integer(), Some(500));
+        assert!(map.get("walk_title_mib").is_none());
     }
 
     /// The card's use no category names is its use less every one of them

@@ -336,6 +336,13 @@ pub(crate) fn preparing_parts(us: [u64; 6]) {
     ]);
 }
 
+/// Figures of `[memory.sync]` (the `Sync*` ones), totals since the line
+/// that gives them last did (not per frame): each mechanism's line gives its
+/// own as it takes its counters, once a second (or once a frame).
+pub(crate) fn sync(values: &[(Figure, u64)]) {
+    report::figures(values);
+}
+
 /// Passes over the heap's buffer views per frame, and their ms.
 pub(crate) fn heap_buffers(frames: f64, passes: f64, ms: f64) {
     report::figures(&[
@@ -585,6 +592,7 @@ fn memory_map() {
     set(Part::SnapshotBuffers, snapshots);
     set(Part::CardBufferCopies, card_copies);
     set(Part::CardSparseTiles, sparse);
+    set(Part::SparseWindowSides, crate::shadow::report_sparse_sides());
     set(Part::ListScratch, crate::host::ALIVE[2].load(Relaxed));
     set(Part::ListUploads, crate::host::ALIVE[7].load(Relaxed));
     let lists = crate::host::ALIVE[0].load(Relaxed);
@@ -656,6 +664,10 @@ fn memory_map() {
     if unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) } != 0 {
         report::map_commit(c.PagefileUsage as u64);
     }
+    // The walk of the address space: what the system says of the same memory.
+    crate::memwalk::report();
+    // `[memory.sync]`: the standing check's findings (left out with it off).
+    report::sync_check_set(crate::host::upcheck::sync_counts());
 }
 
 #[cfg(test)]
