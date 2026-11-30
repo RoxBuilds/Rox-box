@@ -447,7 +447,13 @@ fn a_poll_loop_has_its_own_limit_and_cut_lanes_are_counted() {
             if counts {
                 let cuts = got.last().expect("the buffer of cut loops");
                 assert_eq!(cuts[slot], 1, "{label}: one lane cut");
-                assert_eq!(cuts.iter().map(|&n| u64::from(n)).sum::<u64>(), 1, "{label}");
+                let counts = &cuts[..super::LOOP_CUTS as usize];
+                assert_eq!(counts.iter().map(|&n| u64::from(n)).sum::<u64>(), 1, "{label}");
+                // The loop it was cut in: its head, the add after the table's words and the move.
+                if super::loop_cut_heads() {
+                    let head = 4 * (TABLE.len() as u32 + 1);
+                    assert_eq!(cuts[(super::LOOP_CUTS as usize) + slot], head + 1, "{label}: the loop noted");
+                }
             }
         }
     }

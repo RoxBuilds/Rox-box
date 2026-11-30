@@ -105,6 +105,29 @@ fn arenas_shared() -> bool {
     })
 }
 
+/// Whether the arenas' pages the title wrote since they were last taken are
+/// taken again at every submission of a list that uses title memory by address
+/// (`VICTORY_RT_REFRESH`; on unless `0`).
+///
+/// `0` (as before): a page is taken when a dispatch names it (once a frame, when
+/// the dispatch is recorded) and otherwise only by the sweep, one page in
+/// [`SWEEP`] a frame. A page shaders reach only through a pointer out of memory
+/// (the instances a top-level structure points at, nodes and vertices found
+/// from them) is then up to [`SWEEP`] frames old on the card, and a page the
+/// title writes after it recorded the dispatch is a frame old: a walk then
+/// follows old pointers. On: at each such submission, before the copies go up,
+/// the write watch is asked once per run of held pages, and the pages written
+/// since they were last taken are taken (as the sweep takes them: the dwords
+/// that differ). Costs one write-watch asking per run of held pages per such
+/// submission; the line of title memory by address says the runs asked and the
+/// pages taken. Packed structures are left to their landing. The demo title's
+/// pointer chase (`--memory`, scene (f)) follows no old pointer with it on, and
+/// thousands of lanes do with `0`, on the card and on WARP.
+fn refresh_written() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RT_REFRESH").is_none_or(|v| v != "0"))
+}
+
 /// Frames before an arena is asked for again after the card had no room.
 const ARENA_RETRY: u64 = 60;
 /// Pages held, at least, however small the card's budget: two arenas.
@@ -249,6 +272,11 @@ struct Stats {
     /// view, a structure named in upload memory.
     came: [u64; 4],
     micros: u64,
+    /// With [`refresh_written`]: submissions, runs of held pages asked, pages
+    /// taken again.
+    refreshes: u64,
+    refresh_runs: u64,
+    refreshed: u64,
 }
 
 // SAFETY: the mappings are of memory the struct owns; all access is under
@@ -661,6 +689,62 @@ impl Memory {
         self.stats.micros += started.elapsed().as_micros() as u64;
     }
 
+    /// At a submission ([`refresh_written`]): every held page the title wrote
+    /// since it was last taken is taken again, and what changed goes to the
+    /// card with this submission's copies. Pages held for packed structures
+    /// alone are their landing's ([`Memory::land`]).
+    fn refresh(&mut self) {
+        let started = std::time::Instant::now();
+        let mut held: Vec<u64> = self.pages.iter().filter(|(_, h)| !h.theirs).map(|(&p, _)| p).collect();
+        held.sort_unstable();
+        self.stats.refreshes += 1;
+        let mut i = 0;
+        while i < held.len() {
+            let first = held[i];
+            let mut end = first + 1;
+            i += 1;
+            while i < held.len() && held[i] == end {
+                end += 1;
+                i += 1;
+            }
+            self.stats.refresh_runs += 1;
+            let answer = crate::watch::writes((first * PAGE) as usize, (end * PAGE) as usize, true);
+            let now = answer.as_ref().map_or(1, |a| a.0);
+            for page in first..end {
+                let wrote = answer
+                    .as_ref()
+                    .map(|(_, w)| w.binary_search_by_key(&(page as usize), |w| w.0).map_or(0, |i| w[i].1));
+                let Some(h) = self.pages.get_mut(&page) else { continue };
+                // (Not watched: taken every time, as the sweep would.)
+                if h.taken != 0 && wrote.is_some_and(|w| w <= h.taken) {
+                    continue;
+                }
+                let never = std::mem::replace(&mut h.taken, now.max(1)) == 0;
+                h.looked = self.frame;
+                let (at, copy) = (h.at, h.copy);
+                let base = at - self.copies[copy].span().0 as usize;
+                let mut title = [0u8; PIECE];
+                let mut changed = false;
+                for piece in (0..PAGE as usize).step_by(PIECE) {
+                    let from = (page * PAGE) as usize + piece;
+                    // (Pages that are not there read as zeros.)
+                    crate::host::copy_mapped(title.as_mut_ptr(), from as *const u8, PIECE, false);
+                    // SAFETY: a page of an arena of ours, under the mutex.
+                    let ours = unsafe { std::slice::from_raw_parts_mut((at + piece) as *mut u8, PIECE) };
+                    let n = merge(&title, ours, never);
+                    if n > 0 {
+                        changed = true;
+                        self.stats.changed += n as u64 * 4;
+                        crate::watch::wrote(at + piece, PIECE);
+                        self.copies[copy].resend(base + piece, base + piece + PIECE);
+                    }
+                }
+                self.stats.refreshed += u64::from(changed);
+            }
+        }
+        self.stats.micros += started.elapsed().as_micros() as u64;
+    }
+
     /// The bytes of a packed structure title memory has at `address` by now,
     /// and its first two dwords.
     fn packed_at(&self, address: u64) -> Option<(u64, u64)> {
@@ -882,7 +966,8 @@ impl Memory {
             "title memory by address: {} pages ({} MB) in {} arenas ({} in the PC's memory, at most {} MB), {} copies in all; per frame {:.0} dispatches that read, {:.0} that build, \
              {:.1} pages that had no copy, {:.1} pages turned down, {:.1} results brought back; {:.0} pages looked at, {:.1} KB changed, \
              {:.1} packed structures ({} there), {:.2} ms; {} windows; since the last line {} KB of packed structures came and {} of them went, \
-             and pages for constants {}, views written {}, others {}, upload memory {}, faults in all {}",
+             and pages for constants {}, views written {}, others {}, upload memory {}, faults in all {}; \
+             pages taken again at submissions (VICTORY_RT_REFRESH) {:.1} a frame, in {:.1} submissions and {:.0} runs asked",
             self.pages.len(),
             (self.pages.len() as u64 * PAGE) >> 20,
             self.arenas.len(),
@@ -906,11 +991,18 @@ impl Memory {
             s.came[1],
             s.came[2],
             s.came[3],
-            self.faulted
+            self.faulted,
+            s.refreshed as f64 / frames,
+            s.refreshes as f64 / frames,
+            s.refresh_runs as f64 / frames
         );
         self.stats.from = Some((now, self.frame));
     }
 }
+
+/// A list with this key ([`HostList::used`]) has its held pages taken again
+/// at its submission ([`refresh_written`]).
+const REFRESH: usize = usize::MAX - (10 << 33);
 
 /// A list with this key ([`HostList::used`]) asks the builder for sizes.
 const SIZES: usize = usize::MAX - (9 << 33);
@@ -1095,6 +1187,16 @@ pub(crate) fn ready(
     }
     while builds && m.free.len() < SPARE && m.pages.len() + m.free.len() < m.most && m.another() {}
     m.stats.uses[usize::from(builds)] += 1;
+    // At its submission, before the copies it brings up go: what the title
+    // wrote in held pages since they were taken ([`refresh_written`]).
+    if refresh_written() && list.first_use(REFRESH) {
+        list.defer_host(|| {
+            if let Some(m) = MEMORY.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                m.refresh();
+            }
+        });
+        m.bring_up(list);
+    }
     // Once per list and page named: the builder dispatches hundreds of times
     // a frame with the same arguments.
     const READ: usize = usize::MAX - 0x6d;

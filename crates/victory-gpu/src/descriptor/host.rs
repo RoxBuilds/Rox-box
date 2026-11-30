@@ -195,6 +195,13 @@ pub(crate) struct HostHeap {
     /// (`victory_shader::emit::SLOT_STRIDES`): an upload buffer of
     /// `SLOT_STRIDES_COUNT` dwords, its GPU address and its mapping.
     strides: Option<(ID3D12Resource, u64, usize)>,
+    /// View heaps, with `victory_shader::emit::table_view_addresses`: the
+    /// title address of the buffer or structure view at each slot, for
+    /// shaders that take the address of a view they pick from a table by a
+    /// computed index (`victory_shader::emit::SLOT_TABLE_ADDRESSES`): an
+    /// upload buffer of `SLOT_STRIDES_COUNT` pairs of dwords, its GPU address
+    /// and its mapping.
+    addresses: Option<(ID3D12Resource, u64, usize)>,
     /// Title slots holding buffer views. Such a view gets its host slot
     /// (and its memory a host copy) only when something reads it: a draw
     /// through a table, or [`HostHeap::buffer_slots`] for shaders that pick
@@ -2058,6 +2065,19 @@ impl HostHeap {
                 Some((buffer, gpu, data as usize))
             })
             .flatten();
+        let addresses = (!sampler && victory_shader::emit::table_view_addresses())
+            .then(|| {
+                let bytes = u64::from(victory_shader::emit::SLOT_STRIDES_COUNT) * 8;
+                let (buffer, data) = host.upload_buffer(bytes)?;
+                // SAFETY: the buffer's whole mapping; a live buffer.
+                let gpu = unsafe {
+                    std::ptr::write_bytes(data, 0, bytes as usize);
+                    buffer.GetGPUVirtualAddress()
+                };
+                crate::host::name(&buffer, || "view addresses by view heap slot".to_owned());
+                Some((buffer, gpu, data as usize))
+            })
+            .flatten();
         let marks = std::sync::Arc::new(QueueMarks::new(if sampler { 0 } else { count as usize }));
         let h = HostHeap {
             heap,
@@ -2087,6 +2107,7 @@ impl HostHeap {
             gave: std::sync::atomic::AtomicU64::new(0),
             dry: std::sync::atomic::AtomicU64::new(u64::MAX),
             strides,
+            addresses,
             buffers: Slots::new(count as usize),
             changed: Slots::new(count as usize),
             textures: Mutex::new(TextureQueue::with_marks(marks.clone())),
@@ -2332,6 +2353,13 @@ impl HostHeap {
     /// The table's buffer, for a list to hold.
     pub(crate) fn strides_buffer(&self) -> Option<&ID3D12Resource> {
         self.strides.as_ref().map(|s| &s.0)
+    }
+
+    /// The GPU address of the table of view addresses by slot, and its
+    /// buffer for a list to hold (view heaps, with
+    /// `victory_shader::emit::table_view_addresses`).
+    pub(crate) fn addresses_table(&self) -> Option<(u64, &ID3D12Resource)> {
+        self.addresses.as_ref().map(|a| (a.1, &a.0))
     }
 
     /// Up to `max` title slots whose texture view is due at `frame`, each
@@ -3402,6 +3430,7 @@ impl HostHeap {
         let stride = view.and_then(view_stride);
         let kind = view.map_or(0, view_kind);
         self.write_stride(index, stride.unwrap_or(0) | kind);
+        self.write_address(index, view.and_then(view_address).unwrap_or(0));
         let was = if stride.is_some() {
             self.buffers.put(index);
             true
@@ -3432,13 +3461,34 @@ impl HostHeap {
         }
     }
 
+    /// Writes the title address `address` of the view at view-heap slot
+    /// `index` into the host's [`victory_shader::emit::SLOT_TABLE_ADDRESSES`]
+    /// table (0: none).
+    #[inline]
+    fn write_address(&self, index: u32, address: u64) {
+        if let Some((_, _, data)) = &self.addresses
+            && index < victory_shader::emit::SLOT_STRIDES_COUNT
+        {
+            // SAFETY: inside the mapping; shaders read it while we write (two
+            // aligned dwords; a dynamic slot is its list's until it has run).
+            unsafe {
+                let at = (*data as *mut u32).add(2 * index as usize);
+                at.write_volatile(address as u32);
+                at.add(1).write_volatile((address >> 32) as u32);
+            }
+        }
+    }
+
     /// [`HostHeap::write_stride`] for a slot made or nulled now (a dynamic
     /// one, or a title slot's host copy), unless `VICTORY_DYNAMIC_STRIDES=0`.
+    /// Its address is 0 until the caller says it
+    /// ([`HostHeap::write_address`]).
     #[inline]
     fn write_made_stride(&self, index: u32, word: u32) {
         if dynamic_strides() {
             self.write_stride(index, word);
         }
+        self.write_address(index, 0);
     }
 
     /// [`HostHeap::release`] of slots the heap numbered `id` took
@@ -3488,6 +3538,9 @@ impl HostHeap {
         self.put(index);
         self.twin_made(index, kept.is_some() && twinned(view));
         self.write_made_stride(index, if kept.is_some() { view_stride_word(view) } else { 0 });
+        if kept.is_some() {
+            self.write_address(index, view_address(view).unwrap_or(0));
+        }
         self.keep(index, kept.flatten());
     }
 
@@ -3539,6 +3592,7 @@ impl HostHeap {
                 self.clear_twin(index);
             }
             self.write_made_stride(index, made.stride_word);
+            self.write_address(index, view_address(&made.view).unwrap_or(0));
             self.keep(index, made.kept.clone());
             Some(made.listed)
         })

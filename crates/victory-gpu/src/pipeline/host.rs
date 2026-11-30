@@ -370,8 +370,8 @@ pub(crate) fn bounded_root_srvs() -> bool {
 /// After upstream GPL-3.0 fork, commit f4b48ad766dd "Publish the pareto-residency
 /// Windows build and portable launcher": `SLOT_TABLE_STRIDES` in this test. Here: the test is a function of its own.
 pub(crate) fn ours_root_srv(slot: u8) -> bool {
-    use victory_shader::emit::{SLOT_MEMORY, SLOT_STRIDES, SLOT_TABLE_STRIDES};
-    slot == SLOT_STRIDES || slot == SLOT_TABLE_STRIDES || slot == SLOT_MEMORY
+    use victory_shader::emit::{SLOT_MEMORY, SLOT_STRIDES, SLOT_TABLE_ADDRESSES, SLOT_TABLE_STRIDES};
+    slot == SLOT_STRIDES || slot == SLOT_TABLE_STRIDES || slot == SLOT_MEMORY || slot == SLOT_TABLE_ADDRESSES
 }
 
 /// One stage of a host pipeline and where its bindings go.
@@ -1562,17 +1562,20 @@ mod tests {
         let _ = offsets(&inputs);
     }
 
-    /// The root SRVs of ours are the three the shader emitter reserves (the
-    /// table of strides twice over, for heap picks and for tables, and the
-    /// directory of memory); a title's slot is none of them.
+    /// The root SRVs of ours are the four the shader emitter reserves (the
+    /// table of strides twice over, for heap picks and for tables, the
+    /// directory of memory and the table of view addresses); a title's slot is
+    /// none of them.
     #[test]
     fn the_tables_of_strides_are_ours() {
-        use victory_shader::emit::{SLOT_MEMORY, SLOT_STRIDES, SLOT_TABLE_STRIDES};
+        use victory_shader::emit::{SLOT_LOOP_CUTS, SLOT_MEMORY, SLOT_STRIDES, SLOT_TABLE_ADDRESSES, SLOT_TABLE_STRIDES};
         assert!(ours_root_srv(SLOT_STRIDES));
         assert!(ours_root_srv(SLOT_TABLE_STRIDES));
         assert!(ours_root_srv(SLOT_MEMORY));
+        assert!(ours_root_srv(SLOT_TABLE_ADDRESSES));
         assert_ne!(SLOT_STRIDES, SLOT_TABLE_STRIDES);
-        for slot in 0..SLOT_TABLE_STRIDES {
+        const { assert!(SLOT_TABLE_ADDRESSES < SLOT_LOOP_CUTS) };
+        for slot in (0..SLOT_TABLE_STRIDES).filter(|&s| s != SLOT_TABLE_ADDRESSES) {
             assert!(!ours_root_srv(slot), "{slot}");
         }
         assert!(!ours_root_srv(SLOT_TABLE_STRIDES + 1));

@@ -465,6 +465,12 @@ struct Lower<'a> {
     waiting: HashSet<usize>,
     /// Heads of loops that walk ray-tracing structures (`VICTORY_WALK_LOOP_LIMIT`).
     walking: HashSet<usize>,
+    /// With [`super::loop_cut_heads`]: in the block lanes stopped by the loop
+    /// limit leave through, which loop head's code offset plus 1 they come
+    /// from (a join of constants, one per back edge: [`Lower::abort_from`]),
+    /// and its incoming values.
+    abort_head: Option<V>,
+    abort_incoming: Vec<(V, usize)>,
     /// The count and the limit [`Lower::count_iteration`] made last.
     last_count: Option<(V, V)>,
     /// Whether the host's bail word was set as the program started
@@ -2614,6 +2620,8 @@ impl<'a> Lower<'a> {
             abort: None,
             waiting: HashSet::new(),
             walking: HashSet::new(),
+            abort_head: None,
+            abort_incoming: Vec::new(),
             last_count: None,
             bail: None,
             waits: Default::default(),
@@ -4017,6 +4025,41 @@ impl<'a> Lower<'a> {
         let lo = self.host_word(RootType::Other(USER_VIEW_ADDRESS), rp.slot, dword);
         let hi = self.host_word(RootType::Other(USER_VIEW_ADDRESS + 1), rp.slot, dword);
         Some((lo, hi))
+    }
+
+    /// The title address (low dword, bits 32 up) of the buffer view the
+    /// scalar load at `site` reads from a descriptor table or the view heap
+    /// itself at an offset the code computes, from the host's
+    /// [`super::shader::SLOT_TABLE_ADDRESSES`] table at the view's heap slot;
+    /// `None` if the load is from neither.
+    fn table_view_address(&mut self, site: Site) -> Result<Option<(V, V)>, Why> {
+        let Some(a) = self.scalar.get(&site).copied() else {
+            return Ok(None);
+        };
+        if !matches!(
+            self.x.native.layout.get(a.param).map(|p| p.root),
+            Some(RootType::Table | RootType::ResourceHeap)
+        ) {
+            return Ok(None);
+        }
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        let slot = self.heap_index(site, 0, false)?;
+        // Inside the table whatever the index (lanes that do not run
+        // compute one too).
+        let last = self.s.m.i32(super::shader::SLOT_STRIDES_COUNT - 1);
+        let slot = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[slot, last]);
+        self.s.m.tag(slot, Tag::Clamp);
+        let three = self.s.m.i32(3);
+        let byte = self.s.m.bin(c, Bin::Shl, slot, three);
+        let h = self.s.root_srv_handle(super::shader::SLOT_TABLE_ADDRESSES);
+        let iu = self.s.m.undef(i32t);
+        let (mask, align) = (self.s.m.i8(3), self.s.m.i32(4));
+        let r = self.s.op(c, "rawBufferLoad.f32", Attr::ReadOnly, self.s.t.res_ret, 139, &[h, byte, iu, mask, align]);
+        let lo = self.s.m.extract(c, r, 0);
+        let hi = self.s.m.extract(c, r, 1);
+        let (lo, hi) = (self.as_int(lo), self.as_int(hi));
+        Ok(Some((lo, hi)))
     }
 
     /// `lo`, `hi` plus the instruction's byte offset `off`, with the carry.
@@ -7788,6 +7831,28 @@ impl<'a> Lower<'a> {
             // from the host, the other dwords have no value.
             if count <= 4
                 && let Some((lo, hi)) = self.view_address(site)
+            {
+                for k in 0..count {
+                    let reg = Reg::S(code + k as u8);
+                    match k {
+                        0 => self.write(inst, reg, lo, None),
+                        1 => self.write(inst, reg, hi, None),
+                        _ => {
+                            if let Some(v) = inst.write(reg) {
+                                self.vals.insert(v, Val::Missing(OTHER));
+                                self.stale.insert(v);
+                            }
+                        }
+                    }
+                }
+                return Ok(());
+            }
+            // The same, of a view picked from a table by an index the code
+            // computes: the address from the host's table of view addresses
+            // by heap slot (`VICTORY_TABLE_VIEW_ADDRESSES`).
+            if count <= 4
+                && super::table_view_addresses()
+                && let Some((lo, hi)) = self.table_view_address(site)?
             {
                 for k in 0..count {
                     let reg = Reg::S(code + k as u8);
@@ -13785,7 +13850,7 @@ impl<'a> Lower<'a> {
         let term = match self.x.st.exits[b] {
             LaneExit::Jump(t) if self.counters.contains_key(&t) && self.rpo[t] <= self.rpo[b] => {
                 let ok = self.count_iteration(t, pred::IULT);
-                let abort = self.abort_block();
+                let abort = self.abort_from(t);
                 Term::CondBr(ok, self.block[t].expect("reachable"), abort)
             }
             LaneExit::Jump(t) => {
@@ -13976,6 +14041,7 @@ impl<'a> Lower<'a> {
         let h = self.s.root_uav_handle(super::SLOT_LOOP_CUTS);
         let at = self.begin_guarded(Some(cut));
         self.add_cut(self.cur, h);
+        self.note_cut_head(self.cur, h, to);
         self.end_guarded(at, &[]);
         if let Some(last) = self.counters.get_mut(&to).and_then(|c| c.1.last_mut()) {
             last.1 = self.cur;
@@ -13992,6 +14058,41 @@ impl<'a> Lower<'a> {
         self.s.op(block, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[h, add, byte, iu, iu, one]);
     }
 
+    /// In a compute program that notes the loops it cuts
+    /// ([`super::loop_cut_heads`]): the code offset plus 1 of loop head `head`
+    /// (IR block) at its program's dword past the counts of the buffer of cut
+    /// loops, in DXIL block `block`.
+    fn note_cut_head(&mut self, block: usize, h: V, head: usize) {
+        if !(self.compute_program() && super::loop_cut_heads()) {
+            return;
+        }
+        let value = self.s.m.i32(self.x.p.blocks[head].offset as u32 + 1);
+        self.note_cut_value(block, h, value);
+    }
+
+    /// [`Lower::note_cut_head`] of the code offset plus 1 `value`.
+    fn note_cut_value(&mut self, block: usize, h: V, value: V) {
+        let slot = super::loop_cut_slot(&self.x.native.code);
+        // Exchange: the last loop cut.
+        let (exchange, byte) = (self.s.m.i32(8), self.s.m.i32(4 * (super::LOOP_CUTS + slot)));
+        let iu = self.s.m.undef(self.s.t.i32);
+        let i32t = self.s.t.i32;
+        self.s.op(block, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[h, exchange, byte, iu, iu, value]);
+    }
+
+    /// The block a lane the limit stops at the back edge to loop head `head`
+    /// leaves through from the current block: [`Lower::abort_block`], whose
+    /// join of loop heads (when the program notes the loops it cuts) takes
+    /// `head` from here.
+    fn abort_from(&mut self, head: usize) -> usize {
+        let a = self.abort_block();
+        if self.abort_head.is_some() {
+            let value = self.s.m.i32(self.x.p.blocks[head].offset as u32 + 1);
+            self.abort_incoming.push((value, self.cur));
+        }
+        a
+    }
+
     /// The block a lane stopped by [`LOOP_LIMIT`] leaves through.
     fn abort_block(&mut self) -> usize {
         if let Some(a) = self.abort {
@@ -14005,8 +14106,14 @@ impl<'a> Lower<'a> {
         }
         if self.compute_program() && super::loop_cuts() {
             // The lane counts itself in the host's buffer of cut loops, at
-            // its program's dword (`VICTORY_LOOP_CUTS`).
+            // its program's dword (`VICTORY_LOOP_CUTS`), and notes the loop
+            // it was cut in (`VICTORY_LOOP_CUT_HEADS`).
             let h = self.s.root_uav_handle(super::SLOT_LOOP_CUTS);
+            if super::loop_cut_heads() {
+                let phi = self.s.m.phi(a, self.s.t.i32);
+                self.abort_head = Some(phi);
+                self.note_cut_value(a, h, phi);
+            }
             self.add_cut(a, h);
         }
         self.s.m.terminate(a, Term::Ret);
@@ -14178,6 +14285,10 @@ impl<'a> Lower<'a> {
             self.s.m.set_phi(v, incoming);
         }
         for (phi, incoming) in std::mem::take(&mut self.counters).into_values() {
+            self.s.m.set_phi(phi, incoming);
+        }
+        if let Some(phi) = self.abort_head.take() {
+            let incoming = std::mem::take(&mut self.abort_incoming);
             self.s.m.set_phi(phi, incoming);
         }
         Ok(())

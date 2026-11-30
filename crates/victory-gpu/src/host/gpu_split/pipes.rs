@@ -558,7 +558,7 @@ mod cuts {
 
     use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
-    use victory_shader::emit::LOOP_CUTS;
+    use victory_shader::emit::{LOOP_CUT_BUFFER, LOOP_CUTS};
 
     pub(super) struct Buffer {
         _buffer: ID3D12Resource,
@@ -591,7 +591,7 @@ mod cuts {
         BUFFER
             .get_or_init(|| {
                 let host = crate::host::host()?;
-                let bytes = u64::from(LOOP_CUTS) * 4;
+                let bytes = u64::from(LOOP_CUT_BUFFER) * 4;
                 let (buffer, data) = host.shared_buffer(bytes)?;
                 crate::host::name(&buffer, || "compute loops cut at the loop limit".into());
                 // SAFETY: a fresh mapping of at least that many bytes.
@@ -606,8 +606,10 @@ mod cuts {
     /// Lanes cut since the start.
     static ALL: AtomicU64 = AtomicU64::new(0);
 
-    /// The counts since the last look, by dword, each taken (cleared).
-    fn take() -> Vec<(u32, u32)> {
+    /// The counts since the last look, by dword, each taken (cleared), with
+    /// the code offset of the loop last cut (0: not noted,
+    /// `victory_shader::emit::loop_cut_heads`).
+    fn take() -> Vec<(u32, u32, u32)> {
         let Some(b) = buffer() else { return Vec::new() };
         (1..LOOP_CUTS)
             .filter_map(|i| {
@@ -615,7 +617,10 @@ mod cuts {
                 // count it adds meanwhile is taken at the next look.
                 let word = unsafe { &*b.words.add(i as usize) };
                 let n = if word.load(Ordering::Relaxed) == 0 { 0 } else { word.swap(0, Ordering::Relaxed) };
-                (n > 0).then_some((i, n))
+                // SAFETY: as above, the head of the same program.
+                let head = unsafe { &*b.words.add((LOOP_CUTS + i) as usize) };
+                let head = if n > 0 { head.swap(0, Ordering::Relaxed) } else { 0 };
+                (n > 0).then_some((i, n, head))
             })
             .collect()
     }
@@ -644,7 +649,7 @@ mod cuts {
         if cut.is_empty() {
             return;
         }
-        let lanes: u64 = cut.iter().map(|&(_, n)| u64::from(n)).sum();
+        let lanes: u64 = cut.iter().map(|&(_, n, _)| u64::from(n)).sum();
         let all = ALL.fetch_add(lanes, Ordering::Relaxed) + lanes;
         crate::runreport::sync(&[(victory_pipeline::report::Figure::SyncLoopCutLanes, lanes)]);
         tracing::info!("{}", line(&cut, lanes, all, named));
@@ -653,26 +658,30 @@ mod cuts {
     /// At the run's end: the lanes cut since the start, none included.
     pub(super) fn at_the_end() {
         let cut = take();
-        let lanes: u64 = cut.iter().map(|&(_, n)| u64::from(n)).sum();
+        let lanes: u64 = cut.iter().map(|&(_, n, _)| u64::from(n)).sum();
         let all = ALL.fetch_add(lanes, Ordering::Relaxed) + lanes;
         crate::runreport::sync(&[(victory_pipeline::report::Figure::SyncLoopCutLanes, lanes)]);
         let counted = if victory_shader::emit::loop_cuts() { "" } else { " (not counted: VICTORY_LOOP_CUTS=0)" };
         tracing::info!("compute lanes that left their program at the loop limit (VICTORY_LOOP_CUTS), since the start: {all}{counted}");
     }
 
-    /// The line of a second whose cut lanes were `cut` (by dword), `lanes` in
+    /// The line of a second whose cut lanes were `cut` (by dword, with the
+    /// code offset plus 1 of the loop last cut, 0 if not noted), `lanes` in
     /// all, `all` since the start; `named` names a dword's pipelines.
-    pub(super) fn line(cut: &[(u32, u32)], lanes: u64, all: u64, named: impl Fn(u32) -> Vec<String>) -> String {
-        let mut by: Vec<&(u32, u32)> = cut.iter().collect();
-        by.sort_by_key(|&&(slot, n)| (std::cmp::Reverse(n), slot));
+    pub(super) fn line(cut: &[(u32, u32, u32)], lanes: u64, all: u64, named: impl Fn(u32) -> Vec<String>) -> String {
+        let mut by: Vec<&(u32, u32, u32)> = cut.iter().collect();
+        by.sort_by_key(|&&(slot, n, _)| (std::cmp::Reverse(n), slot));
         let mut text = format!(
             "compute lanes that left their program at the loop limit (VICTORY_LOOP_CUTS; a group so cut stores nothing \
              after the loop), a second: {lanes}, since the start {all}; by pipeline:"
         );
-        for &&(slot, n) in by.iter().take(12) {
+        for &&(slot, n, head) in by.iter().take(12) {
             let names = named(slot);
             let who = if names.is_empty() { format!("(program {slot})") } else { names.join(" or ") };
-            text.push_str(&format!(" {who} {n};"));
+            match head {
+                0 => text.push_str(&format!(" {who} {n};")),
+                h => text.push_str(&format!(" {who} {n} (last at the loop at {:#x});", h - 1)),
+            }
         }
         text
     }
@@ -709,13 +718,14 @@ fn loops_from(kind: victory_shader::loops::LoopKind) -> Loops {
 mod tests {
     use super::*;
 
-    /// The line of cut loops names each count's pipelines, the most first.
+    /// The line of cut loops names each count's pipelines, the most first,
+    /// and the loop last cut where the program noted it.
     #[test]
     fn the_line_of_cut_loops_names_their_pipelines() {
         let named = |slot: u32| if slot == 7 { vec!["[compute a]".to_owned()] } else { Vec::new() };
-        let text = cuts::line(&[(9, 3), (7, 40)], 43, 50, named);
+        let text = cuts::line(&[(9, 3, 0), (7, 40, 0x1235)], 43, 50, named);
         assert!(text.contains("a second: 43, since the start 50"), "{text}");
-        let (a, b) = (text.find("[compute a] 40").unwrap(), text.find("(program 9) 3").unwrap());
+        let (a, b) = (text.find("[compute a] 40 (last at the loop at 0x1234)").unwrap(), text.find("(program 9) 3;").unwrap());
         assert!(a < b, "{text}");
     }
 

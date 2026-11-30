@@ -1199,11 +1199,11 @@ impl Module {
             .map(|(i, f)| (f.name.clone(), i as u32))
             .collect();
         // Instructions that left their block keep a stale number: nothing
-        // reads them again (one left at an earlier pass may name a function
-        // past the end).
+        // reads them again (one left by an earlier prune may name a function
+        // past the list's end).
         for inst in &mut self.insts {
             if let Op::Call(f, _) = &mut inst.op
-                && used.get(*f as usize) == Some(&true)
+                && used.get(*f as usize).copied().unwrap_or(false)
             {
                 *f = new[*f as usize];
             }

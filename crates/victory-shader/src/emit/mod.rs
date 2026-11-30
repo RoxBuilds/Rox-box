@@ -120,6 +120,8 @@ mod probe_tests;
 #[cfg(all(test, windows))]
 mod size_tests;
 #[cfg(all(test, windows))]
+mod table_address_tests;
+#[cfg(all(test, windows))]
 mod valu_tests;
 #[cfg(all(test, windows))]
 mod waterfall_tests;
@@ -136,8 +138,8 @@ pub use sampler::StaticSampler;
 pub use lower::{host_settings, set_host_max_wave, set_host_rdna};
 pub use rect::rect_list_gs;
 pub use shader::{
-    BAIL_WORD, LOOP_CUTS, MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_LOOP_CUTS, SLOT_MEMORY, SLOT_STRIDES,
-    SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_BVH_EMPTY, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
+    BAIL_WORD, LOOP_CUT_BUFFER, LOOP_CUTS, MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_LOOP_CUTS, SLOT_MEMORY, SLOT_STRIDES,
+    SLOT_STRIDES_COUNT, SLOT_TABLE_ADDRESSES, SLOT_TABLE_STRIDES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_BVH_EMPTY, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
     loop_cut_slot, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
 };
 
@@ -268,6 +270,34 @@ pub fn table_view_kinds() -> bool {
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_TABLE_VIEW_KINDS").is_none_or(|v| v != "0"))
+}
+
+/// Whether a buffer view the program picks from a descriptor table by an index
+/// it computes, and of which it only takes the address (to walk the
+/// ray-tracing structure behind it: a ray-traced shadow pass's top-level
+/// structure, picked per frame), gets that address from the host's
+/// [`SLOT_TABLE_ADDRESSES`] root SRV at the view's heap slot; on unless
+/// `VICTORY_TABLE_VIEW_ADDRESSES=0`, which gives the old translation (the
+/// program does not translate: "a descriptor read only as data"). A view at a
+/// place the code names is unchanged (its address comes in user data, as
+/// before). Only such programs gain the root SRV. Part of the translation:
+/// the shader cache keys on it.
+pub fn table_view_addresses() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TABLE_VIEW_ADDRESSES_TEST.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    // `VICTORY_TABLE_VIEW_ADDRESSES=0`: a structure's view picked from a table or the view heap by a computed
+    // index, whose address the program walks from, is not translated (as before); on, its address comes from
+    // the host's table of view addresses by heap slot.
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TABLE_VIEW_ADDRESSES").is_none_or(|v| v != "0"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's own setting of [`table_view_addresses`] on its thread.
+    pub(super) static TABLE_VIEW_ADDRESSES_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 #[cfg(test)]
@@ -417,6 +447,19 @@ pub fn poll_loop_scope_reads() -> bool {
 pub fn loop_cuts() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_LOOP_CUTS").is_none_or(|v| v != "0"))
+}
+
+/// Whether a compute lane cut at the loop limit also notes which loop it was
+/// cut in: the code offset of the loop's head, at [`LOOP_CUTS`] + its program's
+/// dword of the buffer of cut loops ([`LOOP_CUT_BUFFER`]; one atomic exchange,
+/// only on the way out at the limit), so that the log names the loop of each
+/// pipeline whose lanes were cut (a walk of a ray-tracing structure, a loop
+/// over the hits along a ray, a builder's loop); on with [`loop_cuts`] unless
+/// `VICTORY_LOOP_CUT_HEADS=0`. Changes nothing a program computes. Part of the
+/// translation: the shader cache keys on it.
+pub fn loop_cut_heads() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    loop_cuts() && *ON.get_or_init(|| std::env::var_os("VICTORY_LOOP_CUT_HEADS").is_none_or(|v| v != "0"))
 }
 
 /// The rounds every compute loop stops at while the host has raised the bail
