@@ -49,6 +49,8 @@ mod inplace;
 mod land;
 pub mod list;
 pub mod object;
+#[cfg(windows)]
+mod pager;
 pub mod pipeline;
 #[cfg(windows)]
 mod picked;
