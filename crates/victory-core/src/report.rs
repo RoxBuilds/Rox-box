@@ -75,7 +75,8 @@ use std::time::{Duration, Instant};
 /// and to `[memory.map]` the CPU sides of sparse windows
 /// (`sparse_window_cpu_sides_mib`, counted nowhere before) and the process's
 /// committed address space by what holds it (`walk_*`: the system's own walk
-/// of it).
+/// of it); and `[streaming]` (the console's DirectStorage requests, the
+/// title's file reads and its page-mapping calls).
 pub const FORMAT: u32 = 10;
 /// Reports kept in the folder: the newest, this one included.
 pub const KEEP: usize = 20;
@@ -452,6 +453,12 @@ pub fn set(stat: Stat, value: u64) {
 /// `stat` is at least `value`.
 pub fn max(stat: Stat, value: u64) {
     STAT[stat as usize].fetch_max(value, Relaxed);
+}
+
+/// What `stat` holds now (for a line of the GPU side's that takes the
+/// difference over a frame: a counter fed as it happens).
+pub fn stat_now(stat: Stat) -> u64 {
+    STAT[stat as usize].load(Relaxed)
 }
 
 /// Why a draw, mesh dispatch or dispatch the title recorded was left out
@@ -2882,6 +2889,121 @@ fn memory_fit(d: &mut Doc, v: Option<[u64; CARD_FIT_KEYS.len()]>) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Streaming (`[streaming]`): the console's DirectStorage requests, the
+// title's own file reads and its page-mapping calls, counted by the runtime
+// always (`victory-hle`'s `dstorage::meter`) and given as it samples them
+// (`streaming_set`); left out of the report until the title streams.
+
+/// How a `[streaming]` number is written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unit {
+    /// As it is.
+    Count,
+    /// Bytes, written in MiB.
+    Mib,
+    /// Microseconds, written in ms.
+    Ms,
+    /// Tenths, written as a decimal.
+    Tenths,
+}
+
+/// The keys of `[streaming]`, in the order the runtime gives the numbers.
+pub const STREAMING_KEYS: [(&str, Unit); 51] = [
+    ("seconds_active", Unit::Count),
+    ("requests", Unit::Count),
+    ("requests_copy", Unit::Count),
+    ("requests_zlib", Unit::Count),
+    ("requests_bcpack", Unit::Count),
+    ("requests_zlib_bcpack", Unit::Count),
+    ("requests_to_pages", Unit::Count),
+    ("requests_from_memory", Unit::Count),
+    ("requests_failed", Unit::Count),
+    ("read_mib", Unit::Mib),
+    ("memory_source_mib", Unit::Mib),
+    ("written_mib", Unit::Mib),
+    ("inflated_mib", Unit::Mib),
+    ("unpacked_mib", Unit::Mib),
+    ("reading_ms", Unit::Ms),
+    ("inflating_ms", Unit::Ms),
+    ("unpacking_ms", Unit::Ms),
+    ("landing_ms", Unit::Ms),
+    ("decode_wait_ms", Unit::Ms),
+    ("submits", Unit::Count),
+    ("submitted_requests", Unit::Count),
+    ("staging_waits", Unit::Count),
+    ("queue_depth_mean", Unit::Tenths),
+    ("queue_depth_most", Unit::Count),
+    ("request_ms_p50", Unit::Ms),
+    ("request_ms_p99", Unit::Ms),
+    ("request_ms_most", Unit::Ms),
+    ("start_wait_ms_p99", Unit::Ms),
+    ("start_wait_ms_most", Unit::Ms),
+    ("run_ms_p99", Unit::Ms),
+    ("run_ms_most", Unit::Ms),
+    ("statuses_written", Unit::Count),
+    ("status_ms_p50", Unit::Ms),
+    ("status_ms_p99", Unit::Ms),
+    ("status_ms_most", Unit::Ms),
+    ("status_seen_ms_p50", Unit::Ms),
+    ("status_seen_ms_p99", Unit::Ms),
+    ("status_seen_ms_most", Unit::Ms),
+    ("title_reads", Unit::Count),
+    ("title_read_mib", Unit::Mib),
+    ("title_read_ms", Unit::Ms),
+    ("title_read_ms_p99", Unit::Ms),
+    ("title_read_ms_most", Unit::Ms),
+    ("title_reads_pending", Unit::Count),
+    ("map_calls", Unit::Count),
+    ("map_pages", Unit::Count),
+    ("map_ms", Unit::Ms),
+    ("map_ms_most", Unit::Ms),
+    ("map_lock_wait_ms", Unit::Ms),
+    ("map_lock_wait_ms_p99", Unit::Ms),
+    ("map_lock_wait_ms_most", Unit::Ms),
+];
+
+/// The streaming figures ([`STREAMING_KEYS`]), and whether they were given.
+static STREAMING: [AtomicU64; STREAMING_KEYS.len()] = [const { AtomicU64::new(0) }; STREAMING_KEYS.len()];
+static STREAMING_GIVEN: AtomicBool = AtomicBool::new(false);
+
+/// The streaming figures as counted now, in [`STREAMING_KEYS`]' order;
+/// `None` changes nothing.
+pub fn streaming_set(values: Option<[u64; STREAMING_KEYS.len()]>) {
+    let Some(values) = values else { return };
+    for (at, n) in STREAMING.iter().zip(values) {
+        at.store(n, Relaxed);
+    }
+    STREAMING_GIVEN.store(true, Relaxed);
+}
+
+fn streaming_take() -> Option<[u64; STREAMING_KEYS.len()]> {
+    STREAMING_GIVEN.load(Relaxed).then(|| std::array::from_fn(|i| STREAMING[i].load(Relaxed)))
+}
+
+/// `[streaming]`, if given.
+fn streaming(d: &mut Doc, v: Option<[u64; STREAMING_KEYS.len()]>) {
+    let Some(v) = v else { return };
+    d.table("streaming");
+    d.comment("the console's DirectStorage requests since the start: seconds with any streaming; requests done by codec,");
+    d.comment("to physical pages, from memory, failed; MiB read from files, taken from memory, written, of them inflated and");
+    d.comment("unpacked; the workers' ms reading, inflating, unpacking BCPack, landing (opening title memory, telling the GPU");
+    d.comment("side), waiting for a turn to inflate or unpack (VICTORY_DSTORAGE_DECODERS); the title's submits and the");
+    d.comment("requests they carried, starts that waited for staging room; requests");
+    d.comment("submitted and not done (sampled every 50 ms while any were, and the most); from submit to done, waiting to");
+    d.comment("start, running, ms; status entries (the title's completion signal) written, from submit to written and from");
+    d.comment("written to the title seeing it, ms; the title's own file reads and its page-mapping calls, with the calls'");
+    d.comment("waits for the runtime's locks (reads of title memory in place, the views) before they could begin");
+    for (&(key, unit), n) in STREAMING_KEYS.iter().zip(v) {
+        match unit {
+            Unit::Count => d.int(key, n),
+            Unit::Mib => d.int(key, (n + (1 << 19)) >> 20),
+            Unit::Ms => d.float(key, n as f64 / 1e3),
+            Unit::Tenths => d.float(key, n as f64 / 10.0),
+        }
+    }
+}
+
 fn view_copies_take() -> Option<[u64; 4]> {
     let v: [u64; 4] = std::array::from_fn(|i| VIEW_COPIES[i].load(Relaxed));
     (!v.contains(&NOT_KNOWN)).then_some(v)
@@ -3844,6 +3966,8 @@ fn run_sections(d: &mut Doc, s: &Snapshot) {
     if let Some(steady) = &s.steady {
         d.float("refresh_ms_steady", refresh(&steady.figures));
     }
+
+    streaming(d, streaming_take());
 
     upscaler(d, upscaler_take());
 
@@ -5270,6 +5394,32 @@ mod tests {
         assert_eq!(map["walk_private_outside_address_space_mib"].as_integer(), Some(6_000));
         assert_eq!(map["walk_outside_less_card_groups_mib"].as_integer(), Some(500));
         assert!(map.get("walk_title_mib").is_none());
+    }
+
+    /// `[streaming]` says every key once given, in its unit (bytes in MiB,
+    /// microseconds in ms, tenths as a decimal), and is left out before.
+    #[test]
+    fn streaming_says_its_numbers_in_their_units_once_given() {
+        let mut d = Doc { out: String::new(), host: false };
+        streaming(&mut d, None);
+        assert!(d.out.is_empty());
+        let mut v = [0u64; STREAMING_KEYS.len()];
+        let at = |key: &str| STREAMING_KEYS.iter().position(|k| k.0 == key).expect(key);
+        v[at("requests")] = 1_234;
+        v[at("read_mib")] = 300 * MIB;
+        v[at("request_ms_p99")] = 41_500;
+        v[at("queue_depth_mean")] = 125;
+        v[at("map_lock_wait_ms_most")] = 1_534_000;
+        streaming(&mut d, Some(v));
+        let table: toml::Table = toml::from_str(&d.out).unwrap_or_else(|e| panic!("{e}\n{}", d.out));
+        let s = table["streaming"].as_table().expect("a table");
+        assert_eq!(s.len(), STREAMING_KEYS.len());
+        assert_eq!(s["requests"].as_integer(), Some(1_234));
+        assert_eq!(s["read_mib"].as_integer(), Some(300));
+        assert_eq!(s["request_ms_p99"].as_float(), Some(41.5));
+        assert_eq!(s["queue_depth_mean"].as_float(), Some(12.5));
+        assert_eq!(s["map_lock_wait_ms_most"].as_float(), Some(1_534.0));
+        assert_eq!(s["requests_failed"].as_integer(), Some(0));
     }
 
     /// The card's use no category names is its use less every one of them

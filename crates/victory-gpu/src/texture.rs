@@ -628,6 +628,21 @@ fn no_wait() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_NO_WAIT").is_some_and(|v| v == "1"))
 }
 
+/// Whether a texture read in place that changed is detiled after the lock
+/// that holds title memory still is let go (`VICTORY_TEXTURE_DETILE_ASIDE=1`;
+/// off unless set): under the lock its levels are judged (which are mapped)
+/// and its bytes copied, then the lock goes and the copy is detiled.
+///
+/// The runtime takes that lock alone for every mapping call of the title's,
+/// and the title's streaming thread makes those before each batch it
+/// submits: a texture detiled in place under the lock (milliseconds for a
+/// big one, while a title streams) holds the next batch back that long. The
+/// copy costs a pass over the bytes, which the hash has just read.
+fn detile_aside() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_DETILE_ASIDE").is_some_and(|v| v == "1"))
+}
+
 /// Whether a refresh that does not wait ([`no_wait`]) and finds a page
 /// missing fills a staging buffer that was never filled from the pages that
 /// are there (`VICTORY_TEXTURE_FILL=0`: it was left as it was made).
@@ -1969,7 +1984,16 @@ impl Staging {
         }
         last.hash = Some(hash);
         found_blind(last);
-        self.detile(tiled);
+        if detile_aside() {
+            let held = self.judge_levels();
+            with_read(size, |read| {
+                read.copy_from_slice(tiled);
+                drop(_mapped);
+                self.detile_levels(read, held);
+            });
+        } else {
+            self.detile(tiled);
+        }
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexChanged, size as u64);
         size
@@ -2049,12 +2073,21 @@ impl Staging {
 
     /// Detiles `tiled` (the texture's memory) into the staging buffer.
     fn detile(&self, tiled: &[u8]) {
+        let held = self.judge_levels();
+        self.detile_levels(tiled, held);
+    }
+
+    /// The first half of [`Staging::detile`]: the staging buffer is marked
+    /// changed, and with levels on demand the levels that are the title's
+    /// now are judged (which asks what of the memory is mapped, so it is
+    /// done while title memory holds still); a bit a level.
+    fn judge_levels(&self) -> u32 {
         self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
         self.changed.store(true, std::sync::atomic::Ordering::Relaxed);
         // Levels on demand: which levels are the title's is judged here,
         // once, for what the staging buffer holds from now on. The step
         // that gives levels their memory goes by this answer.
-        let held = if self.on_demand {
+        if self.on_demand {
             use std::sync::atomic::Ordering::Relaxed;
             let judged = self.judgement();
             self.judged[0].store(judged[0], Relaxed);
@@ -2064,7 +2097,12 @@ impl Staging {
             held
         } else {
             u32::MAX
-        };
+        }
+    }
+
+    /// The second half of [`Staging::detile`]: the levels `held` of `tiled`
+    /// into the staging buffer, the others zeros.
+    fn detile_levels(&self, tiled: &[u8], held: u32) {
         #[cfg(feature = "diagnostics")]
         if tiled.iter().all(|&b| b == 0) {
             tracing::debug!(

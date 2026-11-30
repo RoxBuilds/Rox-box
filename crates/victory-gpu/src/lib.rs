@@ -116,6 +116,10 @@ pub use runreport::sample as report_sample;
 /// `walk_*`) the title's committed ranges.
 #[cfg(windows)]
 pub use memwalk::{TitleRanges, title_ranges_from};
+/// Adds a hook called at every present, which may add to the line of a long
+/// frame (`VICTORY_LONG_FRAME_MS`).
+#[cfg(windows)]
+pub use runreport::{PresentHook, on_present};
 
 /// Whether `switch` is on now, if it is one of those `VICTORY_AB` turns on and
 /// off while the title runs (`ab`).

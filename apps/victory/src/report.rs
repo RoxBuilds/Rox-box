@@ -109,6 +109,7 @@ const SECTIONS: &[&str] = &[
     "memory.sync",
     "memory.sync.steady",
     "textures",
+    "streaming",
     "unimplemented",
     "selftest",
     "selftest.switches",
