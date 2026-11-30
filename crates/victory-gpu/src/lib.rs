@@ -79,6 +79,9 @@ pub mod shader_cache;
 #[cfg(windows)]
 mod memory;
 #[cfg(windows)]
+mod memwalk;
+pub mod pager;
+#[cfg(windows)]
 mod shadow;
 #[cfg(windows)]
 mod shots;
@@ -108,6 +111,10 @@ pub use host::on_failure;
 /// Copies the GPU side's counters into the run report (its sampler).
 #[cfg(windows)]
 pub use runreport::sample as report_sample;
+/// The runtime gives the walk of the address space (`[memory.map]`'s
+/// `walk_*`) the title's committed ranges.
+#[cfg(windows)]
+pub use memwalk::{TitleRanges, title_ranges_from};
 
 /// Whether `switch` is on now, if it is one of those `VICTORY_AB` turns on and
 /// off while the title runs (`ab`).

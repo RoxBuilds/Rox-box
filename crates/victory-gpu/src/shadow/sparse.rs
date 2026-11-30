@@ -148,6 +148,12 @@ pub(super) fn given_now() -> u64 {
     GIVEN.load(Ordering::Relaxed)
 }
 
+/// The bytes of the CPU sides' tiles committed now, for the run report
+/// (`[memory.map]`'s `sparse_window_cpu_sides_mib`).
+pub(super) fn cpu_sides_now() -> u64 {
+    COMMITTED.load(Ordering::Relaxed) * TILE
+}
+
 fn note_given(pool: &Pool) {
     GIVEN.store(pool.given_bytes(), Ordering::Relaxed);
 }
@@ -433,6 +439,7 @@ impl Cell {
             }
             note_given(&pool);
         }
+        crate::memwalk::forget(data);
         // SAFETY: the reservation `make` made, with its copy gone.
         unsafe { mem::VirtualFree(data.cast(), 0, mem::MEM_RELEASE) };
     }
@@ -641,6 +648,7 @@ pub(super) fn make(map: &mut std::collections::BTreeMap<(u64, u64), Arc<Shadow>>
     if data.is_null() {
         return None;
     }
+    crate::memwalk::note(data.cast(), WINDOW as usize, crate::memwalk::Ours::SparseSides);
     crate::host::name(&buffer, || format!("title memory {cell:#x}+{WINDOW:#x}, sparse"));
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };

@@ -8087,7 +8087,7 @@ impl Host {
             sweep_thread(host);
         }
         if !behind {
-            if upcheck::on() {
+            if upcheck::on() || upcheck::sync_on() {
                 upcheck::at_rest(self);
             }
             if sweep_here(aside, now_ms(), SWEPT_LAST.load(Ordering::Relaxed)) {
@@ -8098,7 +8098,7 @@ impl Host {
             // With the present sent ahead nothing else brings a moment
             // with nothing in the air: one is made for the sweep.
             self.settle(&mut submitted, WHY_SYNC);
-            if upcheck::on() {
+            if upcheck::on() || upcheck::sync_on() {
                 upcheck::at_rest(self);
             }
             sweep();

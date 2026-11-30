@@ -20,6 +20,34 @@
 //!
 //! The looks cost memory and time (the bytes sent twice more, and each
 //! copy read over the bus at rest): the check is not for runs that are timed.
+//!
+//! **The standing check** (`VICTORY_SYNC_CHECK=1`, off by default; `=<n>`
+//! with n above 1: at most every n ms) generalises the look at rest into the
+//! invariant every way of keeping title memory must hold, and that the
+//! unified-memory pager's stages are judged by (`crate::pager`): at each
+//! moment with nothing in the air, every host copy of a title page equals
+//! the title's bytes, or, where shaders wrote it, the card's newest writes
+//! (which landed into title memory before that moment). Three mechanisms
+//! are looked at, each counted on its own ([`sync_counts`], the run report's
+//! `[memory.sync]` `check_*`), and the first disagreements of each are
+//! logged:
+//!
+//! - **copies**: the CPU sides of title buffers' copies and of windows of
+//!   title memory, on the pages the change tracking holds for unchanged
+//!   since they were taken, against title memory (a word that differs is
+//!   one no refresh will take: the tracking lost a write, or a landing put
+//!   something else there);
+//! - **card sides**: every copy in the card's memory against its CPU side,
+//!   outside what has not gone up yet (the look at rest above);
+//! - **by address**: the pages of title memory by address held in arenas
+//!   (`crate::memory`), against title memory: a word that differs on a page
+//!   not written since it was taken is a disagreement; a page written since
+//!   and not taken yet is counted as behind (what shaders that reach it by a
+//!   pointer read until the page is taken again).
+//!
+//! Not looked at: textures (their copies are not the title's bytes but
+//! detiled texels) and the host heaps' descriptors (records of the host's,
+//! not bytes of the title's).
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -31,6 +59,136 @@ use crate::shadow::Shadow;
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_UPCOPY_CHECK").is_some_and(|v| v == "1"))
+}
+
+/// The standing check's setting (`VICTORY_SYNC_CHECK`): `None` off (unset or
+/// `0`), else the least ms between two looks (`1`: every moment at rest).
+fn sync_every_ms() -> Option<u64> {
+    static EVERY: OnceLock<Option<u64>> = OnceLock::new();
+    *EVERY.get_or_init(|| {
+        // `VICTORY_SYNC_CHECK=1`: at every moment with nothing in the air, every host copy of title memory is compared
+        // with the title's bytes (diagnostics, off by default; `=<n>`: at most every n ms); counts in `[memory.sync]`.
+        let v = std::env::var("VICTORY_SYNC_CHECK").ok()?;
+        match v.trim().parse::<u64>() {
+            Ok(0) => None,
+            Ok(1) => Some(0),
+            Ok(n) => Some(n),
+            Err(_) => None,
+        }
+    })
+}
+
+/// Whether the standing check is on.
+pub(crate) fn sync_on() -> bool {
+    sync_every_ms().is_some()
+}
+
+/// The standing check's counts since the start, in the run report's order
+/// (`report::SYNC_CHECK_KEYS`).
+mod sync {
+    pub(super) const LOOKS: usize = 0;
+    pub(super) const SKIPPED: usize = 1;
+    pub(super) const COPIES_BYTES: usize = 2;
+    pub(super) const COPIES_WORDS: usize = 3;
+    pub(super) const CARD_BYTES: usize = 4;
+    pub(super) const CARD_WORDS: usize = 5;
+    pub(super) const ADDRESS_PAGES: usize = 6;
+    pub(super) const ADDRESS_WORDS: usize = 7;
+    pub(super) const ADDRESS_BEHIND: usize = 8;
+    pub(super) const DISAGREEMENTS: usize = 9;
+    pub(super) const COUNT: usize = 10;
+}
+
+static SYNC: [std::sync::atomic::AtomicU64; sync::COUNT] = [const { std::sync::atomic::AtomicU64::new(0) }; sync::COUNT];
+
+/// The standing check's counts for the run report; `None` with it off.
+pub(crate) fn sync_counts() -> Option<[u64; sync::COUNT]> {
+    sync_on().then(|| std::array::from_fn(|i| SYNC[i].load(Ordering::Relaxed)))
+}
+
+/// The standing check at a moment with nothing in the air (the submission
+/// lock is held): see the file.
+fn sync_check(host: &Host) {
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let Some(every) = sync_every_ms() else { return };
+    let now = now_ms();
+    let last = LAST.load(Ordering::Relaxed);
+    if last != 0 && now < last + every {
+        return;
+    }
+    LAST.store(now.max(1), Ordering::Relaxed);
+    let began = std::time::Instant::now();
+    let add = |i: usize, n: u64| SYNC[i].fetch_add(n, Ordering::Relaxed);
+    // Copies' CPU sides against title memory.
+    let (mut words, mut pages, mut some) = (0u64, 0u64, Vec::new());
+    let compared = crate::shadow::stale_pages(usize::MAX, &mut |shadow, page, n, (at, copy, title)| {
+        words += n as u64;
+        pages += 1;
+        if some.len() < 4 {
+            some.push(format!(
+                "{n} words in the 64 KiB at {page:#x} of the copy of {:#x}+{:#x} (the first at {at:#x}: the copy {copy:#x}, title memory {title:#x})",
+                shadow.span().0,
+                shadow.span().1
+            ));
+        }
+    });
+    add(sync::COPIES_BYTES, compared as u64);
+    add(sync::COPIES_WORDS, words);
+    if words > 0 {
+        tracing::warn!("sync check: {words} words in {pages} pages of host copies are not title memory's, and nothing told of it: {}", some.join("; "));
+    }
+    // Card sides against CPU sides.
+    let card = match look(host) {
+        Some((bytes, card_words)) => {
+            add(sync::CARD_BYTES, bytes);
+            add(sync::CARD_WORDS, card_words);
+            card_words
+        }
+        None => {
+            add(sync::SKIPPED, 1);
+            0
+        }
+    };
+    // Title memory by address against title memory.
+    let mut address_some = Vec::new();
+    let address = crate::memory::sync_check(&mut |page, n, (at, ours, title)| {
+        if address_some.len() < 4 {
+            address_some.push(format!(
+                "{n} words in the 64 KiB at {:#x} (the first at {at:#x}: the arena {ours:#x}, title memory {title:#x})",
+                page << 16
+            ));
+        }
+    });
+    let address_words = match address {
+        Some([looked, differ, behind]) => {
+            add(sync::ADDRESS_PAGES, looked);
+            add(sync::ADDRESS_WORDS, differ);
+            add(sync::ADDRESS_BEHIND, behind);
+            if differ > 0 {
+                tracing::warn!(
+                    "sync check: {differ} words of title memory by address held in arenas are not title memory's on pages not written since \
+                     they were taken: {}",
+                    address_some.join("; ")
+                );
+            }
+            differ
+        }
+        None => 0,
+    };
+    let disagreements = words + card + address_words;
+    add(sync::DISAGREEMENTS, disagreements);
+    let looks = add(sync::LOOKS, 1) + 1;
+    if looks <= 3 || looks.is_multiple_of(100) || disagreements > 0 {
+        tracing::info!(
+            looks,
+            ms = began.elapsed().as_millis(),
+            "sync check at rest: {} MB of copies compared ({words} words differ), the copies in the card's memory ({card} words \
+             differ), {} pages of title memory by address ({address_words} words differ, {} pages behind)",
+            compared >> 20,
+            address.map_or(0, |a| a[0]),
+            address.map_or(0, |a| a[2]),
+        );
+    }
 }
 
 /// One dispatch looks at up to a piece: `words` words of the card's buffer
@@ -443,6 +601,10 @@ struct Differs {
 /// lock is held): compares every copy in the card's memory with its CPU
 /// side, every few seconds.
 pub(super) fn at_rest(host: &Host) {
+    sync_check(host);
+    if !on() {
+        return;
+    }
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let now = now_ms();
     if now < LAST.load(Ordering::Relaxed) + 4000 {
@@ -509,8 +671,8 @@ fn run(host: &Host, f: impl FnOnce(&ID3D12GraphicsCommandList)) -> Option<()> {
     }
 }
 
-/// The words that differ.
-fn look(host: &Host) -> Option<u64> {
+/// The bytes compared and the words that differ.
+fn look(host: &Host) -> Option<(u64, u64)> {
     let pass = pass(host)?;
     let copies = crate::shadow::carded_copies();
     // (copy, offset, bytes)
@@ -527,7 +689,7 @@ fn look(host: &Host) -> Option<u64> {
         }
     }
     if pieces.is_empty() {
-        return Some(0);
+        return Some((0, 0));
     }
     let size = (pieces.len() as u64 * ANSWER).next_multiple_of(256);
     let (found, answers) = host.shared_buffer(size)?;
@@ -581,7 +743,7 @@ fn look(host: &Host) -> Option<u64> {
         differs.len()
     );
     if differs.is_empty() {
-        return Some(0);
+        return Some((bytes, 0));
     }
     // Per copy, what stands where, of a few pieces.
     const SHOWN: usize = 64;
@@ -652,7 +814,7 @@ fn look(host: &Host) -> Option<u64> {
             some.join("; ")
         );
     }
-    Some(words)
+    Some((bytes, words))
 }
 
 #[cfg(test)]
@@ -798,7 +960,7 @@ mod tests {
             "{wrong} of {ROUNDS} results wrong in title memory, {undone} undone on the card; pieces checked, suspect, put right: {:?}",
             super::torn::STATS.iter().map(|s| s.load(Ordering::Relaxed)).collect::<Vec<_>>()
         );
-        assert_eq!(look(host), Some(0));
+        assert_eq!(look(host).map(|l| l.1), Some(0));
         assert_eq!((wrong, undone), (0, 0), "without VICTORY_FETCH_CHECK=1 most are wrong");
     }
 
@@ -822,7 +984,7 @@ mod tests {
         settle_now(WHY_SYNC);
         assert_eq!(card(host, &shadow)[(5 << 16) + 512], 0x77);
         assert!(title[(5 << 16) + 512] == 0, "it never comes back");
-        assert_eq!(look(host), Some(16), "the look at rest finds it");
+        assert_eq!(look(host).map(|l| l.1), Some(16), "the look at rest finds it");
         title[(5 << 16) + 9000] = 1;
         let b = host.new_list().unwrap();
         shadow.refresh(&b, start as u64, LEN as u64);
@@ -872,7 +1034,7 @@ mod tests {
             if *back.last().unwrap() {
                 let holds = card(host, &shadow);
                 assert_eq!((holds[(37 << 16) + 9000], holds[at]), (round + 1, 0x40 + round));
-                assert_eq!(look(host), Some(0));
+                assert_eq!(look(host).map(|l| l.1), Some(0));
             }
             lists.extend([list, next]);
         }
@@ -1095,7 +1257,7 @@ mod tests {
                 }
             }
             if on() {
-                assert_eq!(look(host), Some(0), "round {round}");
+                assert_eq!(look(host).map(|l| l.1), Some(0), "round {round}");
             }
         }
         eprintln!(
@@ -1184,7 +1346,7 @@ mod tests {
         );
         let holds = card(host, &shadow);
         assert_eq!([holds[D], holds[D + 64], holds[D + 128], holds[D + 192], holds[S]], [2, 7, 0, 5, 9], "the card");
-        assert_eq!(look(host), Some(0));
+        assert_eq!(look(host).map(|l| l.1), Some(0));
         // With the debug layer.
         if let Some(said) = host.log_messages() {
             eprintln!("{said}");
@@ -1278,7 +1440,7 @@ mod tests {
                 host.execute_own(&all);
                 settle_now(WHY_SYNC);
                 lists.push(all);
-                assert_eq!(look(host), Some(0), "round {round}: the card's side is the CPU's side");
+                assert_eq!(look(host).map(|l| l.1), Some(0), "round {round}: the card's side is the CPU's side");
                 let holds = card(host, &shadow);
                 let wrong = |held: &[u8]| (0..USED / 4).filter(|w| held[w * 4..w * 4 + 4] != model[w * 4..w * 4 + 4]).collect::<Vec<_>>();
                 let (on_card, in_title) = (wrong(&holds), wrong(title));

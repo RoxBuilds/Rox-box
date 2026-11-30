@@ -178,7 +178,7 @@ what it holds and what it never does. Sections and keys, in order:
 
 | Key | Meaning |
 |---|---|
-| `format` | The report format's version (9; 8 had no `card_over_budget_*` keys in `[memory.pressure]`, no `[memory.fit]`, and no `card_textures_in_blocks_mib` or `card_not_named_mib` in `[memory.map]`; 7 counted in `card_relief_freed_mib` the blocks of textures made ahead that relief let go and that were made again at once, and had no `card_relief_in_blocks_mib`, `card_compact_blocks_released` or `card_compact_returned_mib`; 6 left the card's memory in use and the host lists' driver objects out of `[memory.map]`'s `accounted_total_mib`, so its `unaccounted_mib` held them, and had no `card_in_use_mib`, `host_lists_driver_estimate_mib`, `card_texture_blocks_free_mib`, `host_lists_idle`, `card_relief_looks` or `card_relief_freed_mib`; 5 had no figures of compute pipelines in `[gpu_time]` and no `asked_to_leave_out`; 4 had no `[gpu_time]`; 3 had no `[memory.map]`; 2 had no `kind`, and its `[frame_time]` left out the frames of the last part of a second, and a short run's `[frame_time.steady]` was all zeros; 1 had no `[frame_time]`, `[memory.pressure]`, `[textures]`, `first_draw_s`, `left_out_avg_steady` or `pipelines_gone_without`) |
+| `format` | The report format's version (10; 9 had no `[memory.sync]` or `[memory.sync.steady]`, and no `walk_*` keys or `sparse_window_cpu_sides_mib` in `[memory.map]`, whose `unaccounted_mib` held the latter; 8 had no `card_over_budget_*` keys in `[memory.pressure]`, no `[memory.fit]`, and no `card_textures_in_blocks_mib` or `card_not_named_mib` in `[memory.map]`; 7 counted in `card_relief_freed_mib` the blocks of textures made ahead that relief let go and that were made again at once, and had no `card_relief_in_blocks_mib`, `card_compact_blocks_released` or `card_compact_returned_mib`; 6 left the card's memory in use and the host lists' driver objects out of `[memory.map]`'s `accounted_total_mib`, so its `unaccounted_mib` held them, and had no `card_in_use_mib`, `host_lists_driver_estimate_mib`, `card_texture_blocks_free_mib`, `host_lists_idle`, `card_relief_looks` or `card_relief_freed_mib`; 5 had no figures of compute pipelines in `[gpu_time]` and no `asked_to_leave_out`; 4 had no `[gpu_time]`; 3 had no `[memory.map]`; 2 had no `kind`, and its `[frame_time]` left out the frames of the last part of a second, and a short run's `[frame_time.steady]` was all zeros; 1 had no `[frame_time]`, `[memory.pressure]`, `[textures]`, `first_draw_s`, `left_out_avg_steady` or `pipelines_gone_without`) |
 | `kind` | `run` (`selftest` for [the self-test's report](#the-self-tests-report)) |
 | **`[rox_box]`** | |
 | `version`, `diagnostics` | Rox-box's version; whether it is a build with the `diagnostics` feature |
@@ -221,6 +221,7 @@ what it holds and what it never does. Sections and keys, in order:
 | **`[memory.pressure]`** | How short memory ran: the lowest free memory and commit headroom, time at each governor level, the card past its budget, the commit guard, the waits for new memory ([below](#reading-memory-pressure-and-textures)) |
 | **`[memory.views]`** | The runtime's views of title pages and the descriptor table's entries of views without a resource, since the start ([below](#reading-memoryviews)) |
 | **`[memory.map]`**, **`[memory.map.peak]`** | Where the process's memory is, by our own categories, in MiB, as of the report (sampled each time it is written) and the most each held ([below](#reading-the-memory-map)) |
+| **`[memory.sync]`**, **`[memory.sync.steady]`** | Format 10. How title memory and the host's copies of it were kept alike, per frame over the whole run and over the steady state: by mechanism, what was looked at to find what changed and what was found changed, both ways; holes (pages reached by address with no copy, ranges with no host copy) and compute lanes cut at the loop limit; the host's bytes per title byte; the standing check's findings with `VICTORY_SYNC_CHECK` ([below](#reading-memorysync)) |
 | **`[memory.view_copies]`** | Copies of buffer views' own bytes (views that begin off their copy's elements) since the start: `cut_from_blocks` (`VICTORY_VIEW_BYTES_POOL`), `own_buffers_made` (each a new buffer of the PC's memory the card shares, made resident and waited for); and the blocks they are cut from now, `blocks` and `blocks_mib`. With the pool on, `own_buffers_made` is the few copies longer than 64 KiB; with it off, every copy not made on a buffer let go of before. The blocks' bytes no copy holds are counted in `[memory.map]`'s `title_buffer_copies_mib` |
 | **`[textures]`** | Textures shaders pick from the view heap by index: uploads, slots waiting for their memory, a full card; texture refreshes per frame ([below](#reading-memory-pressure-and-textures)) |
 | **`[upscaler]`** | The host upscaler ([upscaling.md](upscaling.md); absent until the GPU side first gave its figures): `state` (`not_asked`: no title made an upscale context yet, `off`: `VICTORY_HOST_UPSCALER=0`, `no_dll`, `dll_refused`: it did not load, lacked an export or offered no FSR 3.1 or later, `ready`); `host_ran`, whether any upscale ran on it; `contexts` made on the host; `host_dispatches`, the upscales recorded on the host, and `title_dispatches`, those the title's own upscaler did instead; `failures`, host contexts or dispatches that failed (the title's own upscaler then does that context's upscales); `timed`, `card_ms_mean` and `card_ms_most`: the card's time of a host upscale, by GPU timestamps around it ([below](#reading-upscaler)) |
@@ -389,6 +390,7 @@ counted and empty is `0`. Nothing here is a name, an address or a path.
 | `title_default_blocks_mib` | Blocks the title took from the default heap | Exact |
 | `title_buffer_copies_mib` | Host copies of title buffers: bytes of copies alive less the windows' lengths, and the bytes of the blocks copies of views' own bytes are cut from that no copy holds (`[memory.view_copies]`) | Estimate (a copy only a list still holds, whose window is gone from the table, counts here) |
 | `windows_of_title_memory_mib` | Host copies of windows of title memory outside buffers (not sparse: those hold tiles on the card) | Exact lengths; the table is read without waiting, the last figure stands if it is being written |
+| `sparse_window_cpu_sides_mib` | Format 10. The CPU sides of sparse windows: the tiles of their reservations committed, which a format 9 counted nowhere (so in its `unaccounted_mib`) | Exact |
 | `snapshot_buffers_mib` | Snapshot buffers kept for reuse (capacity) | Exact, as above |
 | `list_scratch_mib` | Scratch chunks of host lists alive (held, spare and reserve) | Exact |
 | `list_upload_buffers_mib` | The other upload buffers of host lists | Exact |
@@ -406,6 +408,7 @@ counted and empty is `0`. Nothing here is a name, an address or a path.
 | `card_not_named_mib` | Format 9. `card_in_use_mib` less every `card_*` category above and `descriptor_heaps_mib`: the card's memory in use that none of them names (objects let go that wait for the submissions that may use them, and allocations no category counts, such as the swap chain's and the driver's own) | The difference; left out while the card's use is not known |
 | `card_texture_blocks_free_mib` | What the blocks of textures (`VICTORY_TEXTURE_POOL`) hold that no texture uses: the card's memory they keep (in `card_in_use_mib`), which new textures take first. Much of it with the card past its budget is memory the blocks do not give back until a whole block is empty | Exact; left out while the pool's lock is held when the report is written |
 | `host_lists_alive` | A count: host lists alive (their driver objects: `host_lists_driver_estimate_mib`) | Exact count |
+| `walk_*` | Format 10. The system's own walk of the address space when the report is written (`VICTORY_MEMORY_WALK=0`: left out), [below](#the-walk-of-the-address-space) | Exact as the system counts it; the title's part is left out when its table was in use |
 | `host_lists_idle` | A count: of those, the ones kept idle for the next recordings and in the reserve kept back for want of memory (`VICTORY_IDLE_BY_FRAME`: as many as a frame asked for lately, on a PC of 24 GiB or less) | Exact count; left out while the pool's lock is held |
 
 The card's own use is also in `[memory]` (`vram_peak`, from the system's own
@@ -417,6 +420,83 @@ driver's other objects, the title's non-committed heaps, the pipeline and
 shader objects the host made (only the bytes above are counted) and the
 tables of descriptors on the CPU side. With `VICTORY_SEND_BAR=1`
 `send_spare_mib` lies in the card's memory and is counted twice.
+
+#### The walk of the address space
+
+The categories above are our own counters; the `walk_*` keys are what the
+system says of the same memory, from a walk of every region of the address
+space (`VirtualQuery`) and of the process heaps, made from the report's thread
+just before each report (`walk_us` is what it took). They tell the private
+commit apart without trusting our counters:
+
+| Key | What |
+|---|---|
+| `walk_private_commit_mib`, `walk_private_working_set_mib`, `walk_working_set_mib`, `walk_shared_commit_mib` | The process's own counters (`PROCESS_MEMORY_COUNTERS_EX2`); the shared commit holds the sections the process maps, such as the title's page pool |
+| `walk_private_in_address_space_mib` | Committed private bytes in regions of the address space |
+| `walk_private_outside_address_space_mib` | The private commit in no region: charged for memory the process does not map |
+| `walk_image_committed_mib`, `walk_mapped_committed_mib` | Committed bytes of images and of mapped views (not private) |
+| `walk_title_mib` | Of the private bytes, those in the title's committed ranges |
+| `walk_cpu_sides_of_copies_mib`, `walk_sparse_window_sides_mib`, `walk_title_resources_ours_mib` | Those in allocations of ours registered as they are made: CPU sides of copies in pageable memory (`VICTORY_CPU_SIDES=plain`), sparse windows' CPU sides, and title resources' memory the write watch sees |
+| `walk_stacks_mib` | Those in allocations with a guard page: thread stacks |
+| `walk_other_private_mib` | The rest of the private bytes; of it, `walk_process_heaps_mib` is what the process heaps hold (our own objects, the driver's small ones), and `walk_other_<size>_mib` splits it by the size of the allocation it lies in (`walk_other_allocations` of them): a driver's allocation of the card's memory or of the PC's memory it shares shows as a block of its size there |
+| `walk_card_local_usage_mib`, `walk_card_non_local_usage_mib` | The card's two memory groups in use (`QueryVideoMemoryInfo`: its own, and the PC's memory it shares) |
+| `walk_host_pipelines` | Pipelines made on the host, whose driver objects no API measures |
+| `walk_outside_less_card_groups_mib` | `walk_private_outside_address_space_mib` less the two groups in use |
+
+What a measurement on one PC found (`memwalk::tests::card_memory_and_its_commit`,
+an ignored test anyone may run on their own card): a buffer or heap in the
+card's own memory adds its size to the private commit and to the private bytes
+in the address space alike, and evicting it changes neither; a buffer of the
+PC's memory the card shares (an upload heap) adds its size to the private
+commit, to the address space and to the card's non-local group; an allocator
+with its list costs about 0.5 MiB of private commit (the map's estimate counts
+0.8), however much it records (what it records goes to the system's commit,
+not the process's); a small compute pipeline about 0.27 MiB. So the map's
+`unaccounted_mib` holds, beside the driver's other objects: the non-local
+group in use that no category of ours names (the map counts only the upload
+memory of ours it knows), the host pipelines' driver objects, and our own
+objects in the process heaps. The walk's keys measure each of them on the
+next run: `walk_card_non_local_usage_mib` against the private categories that
+live there, `walk_host_pipelines`, `walk_process_heaps_mib`, and the size
+classes of the rest.
+
+### Reading `[memory.sync]`
+
+`[memory.sync]` is how the run kept title memory and the host's copies of it
+alike: per frame of the frame meter over the whole run (`frames`), and the
+same per-frame keys over the steady state in `[memory.sync.steady]` (as
+`[frame_time.steady]`). MiB are 2^20 bytes. The figures come from each
+mechanism's own counters as the log's lines take them, once a second (the
+pages by address with no copy once a frame); nothing is added to a frame's
+path for them. As with the write watch's figures in `[frame_time]`, the run's
+last part of a second is left out of some.
+
+| Key | What |
+|---|---|
+| `up_write_watch_asked_mib`, `up_write_watch_found_mib` | CPU to card. The write watch: memory asked about, and the 4 KiB pages it found written |
+| `up_buffer_copies_mib` | Title memory copied into host copies of buffers and windows as the title changed it (`[frame_time]`'s `copies_up_mb`, in MiB) |
+| `up_card_sides_mib` | Bytes sent up to copies in the card's memory |
+| `up_textures_mib` | Texture refreshes (`texture_refresh_mb`, in MiB) |
+| `up_heap_records_read_mib`, `up_heap_records_changed_mib` | Descriptor records the title copies into its heaps as bytes: heap pages read to find them, and the records found new (32 bytes each) |
+| `up_by_address_looked_mib`, `up_by_address_changed_mib` | Title memory by address (pages in arenas): looked at, and bytes that changed |
+| `up_under_shader_writes_looked_mib`, `up_under_shader_writes_put_mib` | Title memory the title changed under shader writes: pages compared (4 KiB), bytes put |
+| `back_declared_mib` | Card to CPU. Shader writes the draws and dispatches declared (a view's range, a root view to the end of its buffer): what the search for what shaders wrote starts from |
+| `back_cpu_snapshot_mib`, `back_cpu_compared_mib` | Looked for on the CPU (copies in the PC's memory): snapshotted, compared |
+| `back_card_compared_mib`, `back_card_fetched_mib` | Looked for on the card (copies in its memory): 64 KiB pieces compared there, and bytes fetched |
+| `back_landing_looked_mib`, `back_landing_changed_mib`, `back_landing_put_mib` | Landings: 4 KiB pages merged into title memory, those with a new byte, and dwords put |
+| `back_written_mib` | What the copy-back wrote into title memory (`copying_back_mb`, in MiB) |
+| `landed_pages` | Pages a landing found a new byte in (the same as `back_landing_changed_mib`, a count) |
+| `by_address_pages_no_copy` | Pages shaders reached by address that had no copy: each such access read 0 or was dropped (the page is there from the next frame) |
+| `ranges_no_host_copy` | Ranges asked for that got no host copy (the draws that use them read missing data) |
+| `loop_cut_lanes` | Compute lanes cut at the loop limit (`VICTORY_LOOP_CUTS`) |
+| `landed_pages_total`, `by_address_pages_no_copy_total`, `loop_cut_lanes_total` | The same three, whole run (in `[memory.sync]` only) |
+| `host_copies_mib`, `title_memory_mib`, `host_bytes_per_title_byte` | The host's copies of title memory (`[memory.map]`: copies of buffers and windows, snapshots, staging, card sides, sparse tiles, textures filled) against title memory (committed, the page pool, default blocks; not the committed resources' memory the layer makes), as the map stands when the report is written |
+| `check_*` | With `VICTORY_SYNC_CHECK=1` (`=<n>`: at most every n ms) only: at each moment with nothing in the air, every host copy of title memory against the title's bytes (`host/upcheck.rs`). `check_looks`, `check_looks_skipped`; host copies' pages the change tracking holds for unchanged, `check_copies_compared_mib` and `check_copies_disagreeing_words`; copies in the card's memory against their CPU sides, `check_card_sides_compared_mib` and `check_card_sides_disagreeing_words`; title memory by address, `check_by_address_pages_compared`, `check_by_address_disagreeing_words` (pages not written since they were taken) and `check_by_address_pages_behind` (written since, not taken yet: what a shader reaching them by a pointer reads stale); `check_disagreements`, the differing words of the three. Any disagreement is a bug of the layer; textures and the host heaps' descriptors are not looked at |
+
+The demo title's unified-memory scene (`--memory`, [demo-title.md](demo-title.md))
+is the workload these figures and the check are judged on: every later way of
+keeping title memory must leave its parts and `check_disagreements = 0` as
+they are.
 
 ### Reading the spared work
 

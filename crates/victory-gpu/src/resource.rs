@@ -1112,6 +1112,7 @@ fn watched_memory(layout: Layout) -> Option<NonNull<u8>> {
     let at = unsafe {
         VirtualAlloc(std::ptr::null(), size, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
     };
+    crate::memwalk::note(at.cast(), size, crate::memwalk::Ours::Resources);
     NonNull::new(at.cast::<u8>())
 }
 
@@ -1119,6 +1120,7 @@ impl Drop for Memory {
     fn drop(&mut self) {
         if self.virtual_watched {
             use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+            crate::memwalk::forget(self.ptr.as_ptr());
             // SAFETY: the base of the allocation `watched_memory` made.
             unsafe { VirtualFree(self.ptr.as_ptr().cast(), 0, MEM_RELEASE) };
             return;

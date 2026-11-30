@@ -930,6 +930,11 @@ mod tests {
         assert_eq!(size_of::<pc::Planes>(), 0x90);
         assert_eq!(size_of::<pc::QueueDesc>(), size_of::<D3D12_COMMAND_QUEUE_DESC>());
         assert_eq!(size_of::<pc::HeapProperties>(), size_of::<D3D12_HEAP_PROPERTIES>());
+        // The demo title's unified-memory scene (`scene::unified`).
+        assert_eq!(size_of::<pc::ResourceHeapDesc>(), size_of::<D3D12_HEAP_DESC>());
+        assert_eq!(offset_of!(pc::ResourceHeapDesc, alignment), offset_of!(D3D12_HEAP_DESC, Alignment));
+        assert_eq!(size_of::<pc::ResourceDesc1>(), size_of::<D3D12_RESOURCE_DESC1>());
+        assert_eq!(offset_of!(pc::ResourceDesc1, feedback_region), offset_of!(D3D12_RESOURCE_DESC1, SamplerFeedbackMipRegion));
         assert_eq!(size_of::<pc::VertexView>(), size_of::<D3D12_VERTEX_BUFFER_VIEW>());
         assert_eq!(size_of::<pc::Code>(), size_of::<D3D12_SHADER_BYTECODE>());
         assert_eq!(size_of::<pc::Viewport>(), size_of::<D3D12_VIEWPORT>());

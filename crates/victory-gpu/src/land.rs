@@ -143,7 +143,16 @@ pub(crate) fn log(frames: f64) {
             u8::from(taken()),
         );
     }
-    let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    let s = STATS.each_ref().map(|s| s.swap(0, Ordering::Relaxed));
+    {
+        use victory_pipeline::report::Figure as F;
+        crate::runreport::sync(&[
+            (F::SyncLandPages, s[stat::PAGES]),
+            (F::SyncLandNewPages, s[stat::NEW_PAGES]),
+            (F::SyncLandDwords, s[stat::DWORDS]),
+        ]);
+    }
+    let s: Vec<f64> = s.iter().map(|&s| s as f64 / frames).collect();
     if s[stat::PIECES] == 0.0 && s[stat::REST] == 0.0 {
         return;
     }
