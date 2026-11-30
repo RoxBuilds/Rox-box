@@ -557,6 +557,9 @@ struct Pipeline {
     /// One of the ray-tracing structure builder's ([`Builder`]).
     #[cfg(windows)]
     builder: bool,
+    /// Made from a description's parts ([`create_serialized_compute`]):
+    /// its draws and dispatches run are counted ([`ran`]).
+    serialized: bool,
 }
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
 
@@ -731,6 +734,23 @@ fn hand_out(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
+    hand_out_as(
+        shaders,
+        #[cfg(windows)]
+        graphics,
+        false,
+        iid,
+        out,
+    )
+}
+
+fn hand_out_as(
+    shaders: Vec<Arc<Shader>>,
+    #[cfg(windows)] graphics: Option<Box<host::GraphicsState>>,
+    serialized: bool,
+    iid: *const Iid,
+    out: *mut This,
+) -> HRESULT {
     tracing::trace!(?shaders, "pipeline state");
     victory_pipeline::report::bump(victory_pipeline::report::Stat::PipelinesCreated);
     #[cfg(windows)]
@@ -755,10 +775,43 @@ fn hand_out(
         host,
         #[cfg(windows)]
         builder,
+        serialized,
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
     });
     object::hand_out(PIPELINE, pipeline, iid, &PIPELINE_IIDS, out)
+}
+
+/// A compute pipeline of `container`, the shader container a description
+/// given to device method 0x218 (`DeserializeComputePipelineStateX`) makes
+/// (`victory_shader::native::serialized::compute_container`): as
+/// [`create_compute`] makes one (its shader shared by content, translated
+/// through the shader cache, its host pipeline from the pipeline library and
+/// the book of known pipelines like any other), marked as made from parts.
+pub(crate) fn create_serialized_compute(container: &[u8], iid: *const Iid, out: *mut This) -> HRESULT {
+    hand_out_as(
+        vec![shader("compute", container)],
+        #[cfg(windows)]
+        None,
+        true,
+        iid,
+        out,
+    )
+}
+
+/// Whether the title's pipeline `this` was made from a description's parts.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn is_serialized(this: This) -> bool {
+    !this.is_null() && pipeline(this).serialized
+}
+
+/// A draw or dispatch of `this` ran on the host: counted for the run report
+/// when the pipeline was made from a description's parts.
+#[cfg(windows)]
+pub(crate) fn ran(this: This) {
+    if is_serialized(this) {
+        victory_pipeline::report::bump(victory_pipeline::report::Stat::SerializedRan);
+    }
 }
 
 /// Device method.
