@@ -177,7 +177,7 @@ geometry).
 - **Pages reached only through pointers:** a page of title memory by address
   that no dispatch names is looked at again only by the sweep (one page in
   128 a frame), and a page a dispatch names is taken when the dispatch is
-  recorded. `VICTORY_RT_REFRESH=1` (off) takes every held page the title wrote
+  recorded. `VICTORY_RT_REFRESH` (on; `=0`: as before) takes every held page the title wrote
   since it was last taken at each submission that uses title memory by
   address.
 - **Which loop was cut:** the log's line of cut loops names, per pipeline, the

@@ -416,6 +416,51 @@ fn the_unified_memory_scene_holds_with_the_standing_check_on() {
     let _ = std::fs::remove_dir_all(&ran.root);
 }
 
+/// Of the unified-memory scene's line of the pointer chase (f): the lanes that
+/// read 0 from a page reached for the first time, and those that followed a
+/// pointer the title had changed.
+fn chase_counts(ran: &Ran) -> (u64, u64) {
+    let line = ran
+        .stdout
+        .lines()
+        .find(|l| l.contains("(f) the pointer chase matched but for"))
+        .unwrap_or_else(|| panic!("no line of the chase:\n{}", ran.tail()));
+    let number_before = |word: &str| -> u64 {
+        let at = line.find(word).unwrap_or_else(|| panic!("{word:?} in {line}"));
+        let n: String = line[..at].trim_end().chars().rev().take_while(char::is_ascii_digit).collect();
+        n.chars().rev().collect::<String>().parse().unwrap_or_else(|_| panic!("a count before {word:?} in {line}"))
+    };
+    (number_before(" lanes that read 0"), number_before(" lanes that followed"))
+}
+
+/// The pointer chase (f) of the unified-memory scene with the pages of title
+/// memory by address taken again at each submission (`VICTORY_RT_REFRESH`, on
+/// by default): no lane follows a pointer the title had changed, so the run
+/// holds with `--strict` but for the pages the card reaches for the first
+/// time (`--strict` fails on those too, so it is left out here and the zeros
+/// are counted: each page is reached once). With `VICTORY_RT_REFRESH=0`, as
+/// before, nearly every lane of every frame after the first follows an old
+/// pointer.
+#[test]
+fn the_pointer_chase_follows_this_frames_pointers_with_pages_taken_at_each_submission() {
+    let frames = FRAMES.to_string();
+    let Some(on) = run_demo_with("chase-on", &["--frames", &frames, "--memory"], &[]) else {
+        return;
+    };
+    assert!(on.status.success(), "the run failed ({:?}):\n{}", on.status, on.tail());
+    on.finished(FRAMES);
+    let (lost, stale) = chase_counts(&on);
+    assert_eq!(stale, 0, "lanes that followed an old pointer, {lost} read 0:\n{}", on.tail());
+    let _ = std::fs::remove_dir_all(&on.root);
+    let Some(off) = run_demo_with("chase-off", &["--frames", &frames, "--memory"], &[("VICTORY_RT_REFRESH", "0")]) else {
+        return;
+    };
+    assert!(off.status.success(), "the run failed ({:?}):\n{}", off.status, off.tail());
+    let (_, stale_off) = chase_counts(&off);
+    assert!(stale_off > 0, "without the refresh the chase follows old pointers, as before:\n{}", off.tail());
+    let _ = std::fs::remove_dir_all(&off.root);
+}
+
 /// The end with everything alive (`--alive`): two of the title's threads
 /// waiting for ever, the late DLL loaded and a frame in flight. The run
 /// ends with the title's code, said in the report, and no crash log; each

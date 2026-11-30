@@ -107,9 +107,9 @@ fn arenas_shared() -> bool {
 
 /// Whether the arenas' pages the title wrote since they were last taken are
 /// taken again at every submission of a list that uses title memory by address
-/// (`VICTORY_RT_REFRESH=1`; off unless `1`).
+/// (`VICTORY_RT_REFRESH`; on unless `0`).
 ///
-/// Off (as before): a page is taken when a dispatch names it (once a frame, when
+/// `0` (as before): a page is taken when a dispatch names it (once a frame, when
 /// the dispatch is recorded) and otherwise only by the sweep, one page in
 /// [`SWEEP`] a frame. A page shaders reach only through a pointer out of memory
 /// (the instances a top-level structure points at, nodes and vertices found
@@ -120,10 +120,12 @@ fn arenas_shared() -> bool {
 /// since they were last taken are taken (as the sweep takes them: the dwords
 /// that differ). Costs one write-watch asking per run of held pages per such
 /// submission; the line of title memory by address says the runs asked and the
-/// pages taken. Packed structures are left to their landing.
+/// pages taken. Packed structures are left to their landing. The demo title's
+/// pointer chase (`--memory`, scene (f)) follows no old pointer with it on, and
+/// thousands of lanes do with `0`, on the card and on WARP.
 fn refresh_written() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_RT_REFRESH").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RT_REFRESH").is_none_or(|v| v != "0"))
 }
 
 /// Frames before an arena is asked for again after the card had no room.
