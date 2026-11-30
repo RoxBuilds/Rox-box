@@ -252,6 +252,12 @@ pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
                 });
                 let _round =
                     crate::timeline::span(if asked { "the heaps' records, for a submission" } else { "the heaps' records, early" });
+                // A round asked for at the title's submit (`crate::heap_marks`)
+                // begins before the submission's own collection of the
+                // pager's dirty log: it makes one of its own first.
+                if asked && crate::heap_marks::on() && crate::pager::dirty::on() {
+                    crate::pager::dirty::collect();
+                }
                 let _ = std::panic::catch_unwind(sync_heaps);
             }
         });

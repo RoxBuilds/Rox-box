@@ -202,7 +202,37 @@ pub(crate) fn lock_waits(frames: f64) -> String {
 static ASKING: (Mutex<Vec<(usize, usize)>>, Condvar) = (Mutex::new(Vec::new()), Condvar::new());
 
 /// Pages `[first, last)` held in [`ASKING`] until dropped.
-struct Asking(usize, usize);
+pub(crate) struct Asking(usize, usize);
+
+/// Every page held in [`ASKING`] until what this returns is dropped: the
+/// pager's collection (`crate::pager::dirty`), which no other asking of the
+/// kernel may come between (taken before the journal's lock, as every
+/// asking takes it).
+pub(crate) fn hold_every_asking() -> Asking {
+    Asking::hold_all()
+}
+
+/// Page `page`'s parts found written, `(page, parts)`, noted in the journal
+/// under one new asking's number, which is returned: the pager's
+/// collection, a cold page's first write, and what we write ourselves
+/// (`crate::pager::dirty`).
+pub(crate) fn note_written(pages: &[(usize, u16)]) -> u64 {
+    let mut j = journal_mut();
+    let now = next_asking();
+    for &(page, parts) in pages {
+        j.note(page, parts, now);
+    }
+    now
+}
+
+/// `f`'s askings of the kernel counted as a submission's own ([`KERNEL`]):
+/// the pager's collection, which stands for the submission's one asking.
+pub(crate) fn as_submissions_own<T>(f: impl FnOnce() -> T) -> T {
+    let was = ONCE_ASKING.replace(true);
+    let got = f();
+    ONCE_ASKING.set(was);
+    got
+}
 
 impl Asking {
     fn hold(first: usize, last: usize) -> Asking {
@@ -245,7 +275,7 @@ thread_local! {
 /// The pages of `[first, last)` the kernel says were written since it was
 /// last asked, in order, each once, with their written parts; `None` if the range is not write-watched
 /// memory of one reservation. The caller holds the range ([`Asking`]).
-fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
+pub(crate) fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
     use windows_sys::Win32::System::Memory::GetWriteWatch;
     const WRITE_WATCH_FLAG_RESET: u32 = 1;
     FOUND.with(|found| {
@@ -267,6 +297,11 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
                 &mut granularity,
             )
         } != 0;
+        #[cfg(test)]
+        {
+            TEST_CALLS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            TEST_CALLS[1].fetch_add(((last - first) * (PAGE >> 10)) as u64, std::sync::atomic::Ordering::Relaxed);
+        }
         #[cfg(feature = "diagnostics")]
         {
             tally(10, u64::from(failed));
@@ -340,6 +375,16 @@ fn counted(pages: usize, found: usize, ns: u64) {
 static REFUSED: [[std::sync::atomic::AtomicU64; 2]; 2] =
     [const { [const { std::sync::atomic::AtomicU64::new(0) }; 2] }; 2];
 
+/// For tests and benches: kernel askings made so far (refused ones too),
+/// and the KiB they were about (not reset by the line).
+#[cfg(test)]
+pub(crate) fn kernel_calls() -> (u64, u64) {
+    TEST_CALLS.each_ref().map(|n| n.load(std::sync::atomic::Ordering::Relaxed)).into()
+}
+
+#[cfg(test)]
+static TEST_CALLS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
 /// [`REFUSED`]: an asking refused after `ns`.
 fn refused(ns: u64) {
     use std::sync::atomic::Ordering::Relaxed;
@@ -352,6 +397,7 @@ fn refused(ns: u64) {
 /// [`REFUSED`], per frame.
 pub(crate) fn kernel_line(frames: f64) {
     use std::sync::atomic::Ordering::Relaxed;
+    crate::pager::dirty::line(frames);
     let k = KERNEL.each_ref().map(|k| k.each_ref().map(|n| n.swap(0, Relaxed)));
     let r = REFUSED.each_ref().map(|r| r.each_ref().map(|n| n.swap(0, Relaxed)));
     let all: [u64; 4] = std::array::from_fn(|i| k[0][i] + k[1][i]);
@@ -507,11 +553,16 @@ fn join_runs(
 pub fn title_memory_watched(at: usize, len: usize) {
     let (first, last) = (at.div_ceil(PAGE), at.saturating_add(len) / PAGE);
     note_reservation(&mut WATCHED.write().unwrap_or_else(|e| e.into_inner()), first, last);
+    // With the pager its pages are the dirty log's from now on.
+    if crate::pager::dirty::on() {
+        crate::pager::dirty::adopt(at, len);
+    }
 }
 
 /// The write-watched reservation at `at` ([`title_memory_watched`]) goes.
 pub fn title_memory_unwatched(at: usize) {
     forget_reservation(&mut WATCHED.write().unwrap_or_else(|e| e.into_inner()), at / PAGE);
+    crate::pager::dirty::forget(at);
 }
 
 /// Asks the kernel about many ranges `(start, end)` at once, before the
@@ -525,8 +576,9 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     let mut pieces: Vec<(usize, usize)> = ranges
         .iter()
         // Not view memory known by its bits: the kernel would refuse the
-        // asking (and, asked together with others, theirs).
-        .filter(|r| r.0 < r.1 && !published(r.0, r.1))
+        // asking (and, asked together with others, theirs). Nor memory of
+        // the pager's dirty log, which its collector asks about.
+        .filter(|r| r.0 < r.1 && !published(r.0, r.1) && !crate::pager::dirty::in_log(r.0, r.1))
         .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
         .collect();
     if pieces.len() < 2 {
@@ -758,7 +810,7 @@ fn ask_rest(ranges: &[(usize, usize)]) {
     // here, once; what is not write-watched stays with `writes`.
     let mut written = Vec::new();
     for &(start, end) in ranges {
-        if start >= end || published(start, end) {
+        if start >= end || published(start, end) || crate::pager::dirty::in_log(start, end) {
             continue;
         }
         let (first, last) = (start / PAGE, end.div_ceil(PAGE));
@@ -794,10 +846,22 @@ pub(crate) fn ask_once_end() {
     }
 }
 
+/// A step of ours wrote title memory where is not known: the submission's
+/// one asking ends ([`ask_once_end`]), and the pager's dirty log is
+/// collected again before it next answers (`crate::pager::dirty::invalidate`):
+/// either way the refreshes that follow ask anew.
+pub(crate) fn wrote_unknown() {
+    ask_once_end();
+    crate::pager::dirty::invalidate();
+}
+
 /// We wrote title memory `[at, at + len)` while a submission's one asking
 /// stands (the title's buffer copies, done at submission): its pages count
 /// as written after that asking, so the refreshes that follow copy them.
 pub(crate) fn wrote(at: usize, len: usize) {
+    // Memory of the pager's dirty log learns it always (no asking stands
+    // for it there: its answers are the log's).
+    crate::pager::dirty::told(at, len);
     let mut j = journal_mut();
     if !j.kept || len == 0 {
         return;
@@ -846,6 +910,24 @@ fn ask_run(pieces: &[(usize, usize)], asked: &mut Vec<(usize, usize)>, written: 
     ask_run(b, asked, written);
 }
 
+/// What [`writes`] says of `[start, end)` if every page of it is the pager's
+/// dirty log's (`crate::pager::dirty`): the journal holds every write to
+/// those pages up to the log's last collection, and every one since that
+/// was told to it (a cold page's first write, our own writes). So the
+/// answer is the journal's, under a new number taken with the journal held
+/// (a collection noting meanwhile notes under a higher one, so what it
+/// finds is taken again). `None` if the range is not the log's.
+fn logged(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
+    if !crate::pager::dirty::in_log(start, end) {
+        return None;
+    }
+    // A step of ours wrote somewhere unknown since the last collection.
+    crate::pager::dirty::fresh();
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    let j = journal();
+    Some((next_asking(), j.written.range(first..last).map(|(&p, &w)| (p, w)).collect()))
+}
+
 /// What [`writes`] would say of `[start, end)` from the journal alone, if
 /// the range lies in one asked ahead ([`ask_ahead`], [`ask_once`]): the
 /// pages written since tracking began and the asking that last found each
@@ -853,6 +935,10 @@ fn ask_run(pieces: &[(usize, usize)], asked: &mut Vec<(usize, usize)>, written: 
 /// it). `None` if the kernel would have to be asked.
 pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    // The pager's dirty log has it ([`logged`]).
+    if let Some(known) = logged(start, end) {
+        return Some(known);
+    }
     let j = journal();
     j.ahead
         .iter()
@@ -866,6 +952,10 @@ pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)
 /// kernel just reported. `None` if the memory is not write-watched (nor,
 /// with `guarded`, view memory, which is then guarded).
 pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Vec<(usize, u64)>)> {
+    // The pager's dirty log: no asking here, its collector made it.
+    if let Some(known) = logged(start, end) {
+        return Some(known);
+    }
     // Guarding asks Windows about the pages and protects them: a view the
     // runtime keeps in its books alone is none to it yet ([`use_lazy_views`]).
     // (Not so with [`use_soft_views`], where such a view is guarded in the
@@ -953,8 +1043,13 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
 /// by their bits. `false` if something would have to be asked.
 pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64], ranged: u64) -> bool {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-    // The bits first, then the journal, as in `writes`.
-    let known = published(start, end);
+    // The bits first, then the journal, as in `writes`; or the pager's
+    // dirty log, which holds every write to its memory ([`logged`]).
+    let in_log = crate::pager::dirty::in_log(start, end);
+    if in_log {
+        crate::pager::dirty::fresh();
+    }
+    let known = in_log || published(start, end);
     #[cfg(feature = "diagnostics")]
     if known {
         crate::faultbook::note(crate::faultbook::What::Known, first, last, 1);
@@ -1042,7 +1137,7 @@ pub(crate) fn light() -> bool {
 
 /// A bit per block of the address space, in pieces made when first needed
 /// and never let go.
-struct Bits([std::sync::atomic::AtomicPtr<BitsPiece>; Bits::PIECES]);
+pub(crate) struct Bits([std::sync::atomic::AtomicPtr<BitsPiece>; Bits::PIECES]);
 
 /// The bits of 4 GiB.
 type BitsPiece = [std::sync::atomic::AtomicU64; Bits::WORDS];
@@ -1052,7 +1147,7 @@ impl Bits {
     /// 128 TiB, what a process has.
     const PIECES: usize = 1 << 15;
 
-    const fn new() -> Bits {
+    pub(crate) const fn new() -> Bits {
         Bits([const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; Bits::PIECES])
     }
 
@@ -1062,7 +1157,7 @@ impl Bits {
         unsafe { piece.as_ref() }
     }
 
-    fn set(&self, block: usize) {
+    pub(crate) fn set(&self, block: usize) {
         use std::sync::atomic::Ordering::{AcqRel, Acquire, SeqCst};
         let word = block / 64;
         let Some(place) = self.0.get(word / Bits::WORDS) else {
@@ -1087,7 +1182,7 @@ impl Bits {
     }
 
     /// Whether it was set, and is no more.
-    fn take(&self, block: usize) -> bool {
+    pub(crate) fn take(&self, block: usize) -> bool {
         self.any(block, block + 1) && {
             let (word, bit) = (block / 64, 1 << (block % 64));
             self.piece(word)
@@ -1095,7 +1190,7 @@ impl Bits {
         }
     }
 
-    fn clear(&self, block: usize) {
+    pub(crate) fn clear(&self, block: usize) {
         let word = block / 64;
         if let Some(piece) = self.piece(word) {
             // Ahead of the protection's change, and seen by whoever the
@@ -1105,7 +1200,7 @@ impl Bits {
     }
 
     /// Whether a bit of `[first, last)` is set.
-    fn any(&self, first: usize, last: usize) -> bool {
+    pub(crate) fn any(&self, first: usize, last: usize) -> bool {
         let mut block = first;
         while block < last {
             let word = block / 64;
@@ -1126,7 +1221,7 @@ impl Bits {
     }
 
     /// Whether the bits of all of `[first, last)` are set (not so of none).
-    fn all(&self, first: usize, last: usize) -> bool {
+    pub(crate) fn all(&self, first: usize, last: usize) -> bool {
         let mut block = first;
         while block < last {
             let word = block / 64;
@@ -1141,6 +1236,24 @@ impl Bits {
             block = until;
         }
         first < last
+    }
+
+    /// Calls `f` with each block of `[first, last)` whose bit is set, in
+    /// order (pieces never made are skipped whole).
+    pub(crate) fn each(&self, first: usize, last: usize, mut f: impl FnMut(usize)) {
+        let mut block = first;
+        while block < last {
+            let word = block / 64;
+            let until = ((word + 1) * 64).min(last);
+            match self.piece(word) {
+                Some(piece) => {
+                    let bits = piece[word % Bits::WORDS].load(std::sync::atomic::Ordering::SeqCst);
+                    BitsOf(bits & in_word(word * 64, block, until)).for_each(|bit| f(word * 64 + bit));
+                    block = until;
+                }
+                None => block = (word / Bits::WORDS + 1) * Bits::WORDS * 64,
+            }
+        }
     }
 }
 
@@ -1332,6 +1445,9 @@ fn placeholder(block: usize) -> bool {
 /// The runtime gave the title memory at `[at, at + len)`, allocated or
 /// committed: what was known of holes there is asked again.
 pub fn title_memory_allocated(at: usize, len: usize) {
+    // Pages of the pager's dirty log committed (again): hot from its next
+    // collection on, whatever they were.
+    crate::pager::dirty::committed(at, len);
     if len == 0 || !known_holes() {
         return;
     }
@@ -2213,6 +2329,10 @@ fn open(g: &mut Guards, start: usize, end: usize) -> usize {
     if first >= last {
         return 0;
     }
+    // Cold pages of the pager's dirty log: noted written, then writable
+    // (not ours to guard here; the guards' lock is taken before the pager's
+    // own, never after).
+    let cold = crate::pager::dirty::open(start, end);
     let mut blocks: Vec<usize> = g.protected.range(first..last).collect();
     let here = blocks.len();
     let aliased: Vec<usize> = g.aliased.range(first..last).collect();
@@ -2238,7 +2358,7 @@ fn open(g: &mut Guards, start: usize, end: usize) -> usize {
         ALIASES[1].fetch_add((blocks.len() - here) as u64, std::sync::atomic::Ordering::Relaxed);
     }
     unguard(g, &blocks);
-    here
+    here + cold
 }
 
 /// Gives write access back to `blocks`, guarded ones.
@@ -2280,7 +2400,7 @@ fn unguard(g: &mut Guards, blocks: &[usize]) {
 pub fn writing(at: usize, len: usize) {
     // The length is the title's (`fread`'s size times count, saturated).
     let last = at.saturating_add(len).div_ceil(BLOCK);
-    if !light() || PROTECTED.any(at / BLOCK, last) {
+    if !light() || PROTECTED.any(at / BLOCK, last) || crate::pager::dirty::read_only_any(at / PAGE, last) {
         let mut g = guards_timed();
         let opened = open(&mut g, at, at.saturating_add(len));
         #[cfg(feature = "diagnostics")]
@@ -2290,6 +2410,8 @@ pub fn writing(at: usize, len: usize) {
         }
         let _ = opened;
     }
+    // Memory of the pager's dirty log: the write is told to it.
+    crate::pager::dirty::told(at, len);
     // A placed texture there changes with no descriptor written.
     crate::descriptor::host::remapped(at, len);
 }
@@ -2324,8 +2446,21 @@ pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
             g.kernel.push((first, last));
         }
     }
+    // (Memory of the pager's dirty log: its cold pages were opened and
+    // noted above; what the kernel writes in its hot ones the next
+    // collection finds. The length may be the title's, saturated, and is not
+    // told.)
     crate::descriptor::host::remapped(at, len);
     KernelWrite(first, if len == 0 { first } else { last })
+}
+
+/// `f`, with the guards' lock held, given whether a block is one the kernel
+/// writes now ([`kernel_writing`]) or the runtime is changing: the pager
+/// makes pages read-only there, so that no kernel write announced before it
+/// fails, and every one announced after it opens them again ([`open`]).
+pub(crate) fn with_kernel_writes<T>(f: impl FnOnce(&dyn Fn(usize) -> bool) -> T) -> T {
+    let g = guards();
+    f(&|block| g.left_alone(block))
 }
 
 impl Drop for KernelWrite {
@@ -2722,6 +2857,10 @@ pub fn title_memory_freed(at: usize, len: usize) {
     // forgotten too, which only costs joined askings there.
     if len == 0 {
         title_memory_unwatched(at);
+    } else {
+        // Pages of the pager's dirty log decommitted: writable first, and
+        // not asked about until committed again.
+        crate::pager::dirty::decommitted(at, len);
     }
     let mut g = guards();
     let first = at / BLOCK;
@@ -2972,6 +3111,11 @@ pub(crate) fn install() {
         }
         let at = r.ExceptionInformation[1];
         let block = at / BLOCK;
+        // A cold page of the pager's dirty log: noted written, then
+        // writable, and the write is made again (ours too).
+        if crate::pager::dirty::fault(at) {
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
         if ours.is_none()
             && PROTECTED.any(block, block + 1)
             // SAFETY: the context the system passes, to go on from.

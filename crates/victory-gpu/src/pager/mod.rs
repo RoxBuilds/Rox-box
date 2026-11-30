@@ -1,5 +1,5 @@
-//! The unified-memory pager (`VICTORY_PAGER=<stage>`, not built yet): one
-//! owner of every title page's state, replacing, stage by stage, the
+//! The unified-memory pager (`VICTORY_PAGER=<stage>`; stage 1, one CPU
+//! dirty log, is [`dirty`]): one owner of every title page's state, replacing, stage by stage, the
 //! mechanisms that keep title memory and the host's copies of it alike
 //! today. Stage 0 builds what every later stage is judged by: the
 //! unified-memory scene of the demo title (`victory_standin::scene::unified`,
@@ -59,3 +59,5 @@
 //! **What it costs.** One protection change per sampled page per landing
 //! and one fault per sampled page read: at one in 64 of the ~1,100 pages a
 //! frame of a run lands, about 17 calls and fewer faults a frame.
+
+pub(crate) mod dirty;

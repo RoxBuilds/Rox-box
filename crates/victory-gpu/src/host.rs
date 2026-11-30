@@ -8023,6 +8023,15 @@ impl Host {
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
         let was_working = working(true);
         submitting(1, runs.len());
+        // The pager's one collection of what the CPU wrote
+        // (`crate::pager::dirty`, `VICTORY_PAGER=1`), before anything of
+        // this submission reads title memory (the heaps' records begun just
+        // below too). Counted as the preparing's asking of the write watch.
+        if let Some(took) = crate::pager::dirty::submission() {
+            let us = took.as_micros() as u64;
+            SUBMISSION_US[0].fetch_add(us, Ordering::Relaxed);
+            PREPARING_PARTS[0].fetch_add(us, Ordering::Relaxed);
+        }
         // The round of the heaps' records asked for when the title submitted
         // these lists, if that is known (`crate::heap_marks`; 0: not).
         let heaps_mark = if late { crate::heap_marks::needed() } else { 0 };
@@ -10381,9 +10390,10 @@ impl HostList {
                     let _step = crate::timeline::span("a step of ours");
                     work();
                     // It wrote title memory, where is not known here: the
-                    // submission's one asking ends, later refreshes ask anew.
+                    // submission's one asking ends, later refreshes ask anew
+                    // (the pager's log is collected again).
                     if matches!(step, Step::Run(_)) {
-                        crate::watch::ask_once_end();
+                        crate::watch::wrote_unknown();
                     }
                     #[cfg(feature = "diagnostics")]
                     {
