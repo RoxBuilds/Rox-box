@@ -1530,3 +1530,135 @@ fn the_console_threads_of_a_two_dimensional_group_are_each_given_once() {
     }
     eprintln!("ran on the hardware device: 64 of 64 console threads, each once");
 }
+
+/// `if (t < s0) { for (i = 0; ; ) { i++; rounds++; a wave OR; LDS; if (any(i == s1)) break; } }`
+/// and every thread then stores 1000 + its rounds to dword t: the walk of a tiled water
+/// program over the words of its local-light mask, whose way out is `s_cbranch_vccz` on a
+/// lane compare, and whose `i` goes round in a VGPR (`v_readfirstlane` at the top, a move
+/// back at the bottom: with EXEC clear no lane takes the new `i`). The wave OR and the LDS
+/// inside need the two host waves to exchange where not every lane runs, so `emit` takes a
+/// form without the skip around the walk; a wave with no lane in it then walks the region with
+/// EXEC clear, never sees its compare hold, and goes round to the loop limit (in the title's
+/// program the cut lanes left it there, their stores lost). With the skip kept
+/// (`VICTORY_WAVE_SKIP_VCC`, `ir::endless_with_exec_clear`) every thread stores what the
+/// console's does and none is cut.
+fn walk_over_words() -> NativeProgram {
+    let mut words = vec![
+        0x7E06_0280, // v_mov_b32 v3, 0: the thread's rounds
+        0x7E08_0201, // v_mov_b32 v4, s1: the last round, in a VGPR
+        0x7E10_0280, // v_mov_b32 v8, 0
+        0xBE8C_047E, // s_mov_b64 s[12:13], exec
+        0x7DA8_0000, // v_cmpx_gt_u32 exec, s0, v0: the threads below s0
+        0xBF88_0021, // s_cbranch_execz done
+        0x7E14_0280, // v_mov_b32 v10, 0: the round, kept in a VGPR between rounds
+        // loop:
+        0x7E28_050A, // v_readfirstlane_b32 s20, v10
+        0x4A06_0681, // v_add_nc_u32 v3, 1, v3
+        0x7E0E_0303, // v_mov_b32 v7, v3
+    ];
+    words.extend_from_slice(&super::wave::WAVE_OR_V7_TO_S7);
+    words.extend_from_slice(&[
+        0xD834_0000,
+        0x0000_0308, // ds_write_b32 v8, v3: LDS written and read where not every lane runs
+        0xD8D8_0000,
+        0x0900_0008, // ds_read_b32 v9, v8
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0x8114_8114, // s_add_i32 s20, s20, 1
+        0x7E14_0214, // v_mov_b32 v10, s20: no lane takes it with EXEC clear
+        0x7D84_0814, // v_cmp_eq_u32 vcc, s20, v4
+        0xBF86_FFE0, // s_cbranch_vccz loop
+        // done:
+        0xBEFE_040C, // s_mov_b64 exec, s[12:13]
+        0x340C_0082, // v_lshlrev_b32 v6, 2, v0
+        0x4A0A_06FF,
+        1000, // v_add_nc_u32 v5, 1000, v3
+        0x38 << 26 | 0x1C << 18 | 1 << 12,
+        0x80 << 24 | 2 << 16 | 5 << 8 | 6, // buffer_store_dword v5, v6, s[8:11], 0 offen
+    ]);
+    super::meetings_tests::native_lds(&words)
+}
+
+/// [`walk_over_words`] as `emit` gives it for a host of 32-lane waves, with the skip of a walk
+/// a wave without lanes never leaves known (`skip_vcc`) or not. The guard is off: this small
+/// program has a cheaper form of before (each half of the walk on its own, with a barrier
+/// they reach apart), where the title's water program, whose other code needs the halves to
+/// exchange too, has none, and keeps the form with the halves meeting at checked barriers
+/// that this gives.
+fn walk_emitted(skip_vcc: bool) -> HostShader {
+    let bytes = crate::dxbc::build(&[]);
+    let c = crate::Container::parse(&bytes).expect("container");
+    let native = walk_over_words();
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+    let io = io::raise(&p, &native).expect("io::raise");
+    let was = lower::TEST_HOST_WAVE.replace(Some(32));
+    ir::TEST_SKIP_VCC.set(Some(skip_vcc));
+    super::WAVE_GUARD_TEST.set(Some(false));
+    let shader = super::emit(&c, &native, &p, &st, &io, &res);
+    let form = super::LAST_FORM.take();
+    super::WAVE_GUARD_TEST.set(None);
+    ir::TEST_SKIP_VCC.set(None);
+    assert_eq!(form.as_deref(), Some("wave-wide branches, meetings checked"), "skip_vcc {skip_vcc}");
+    lower::TEST_HOST_WAVE.set(was);
+    let shader = shader.expect("emit");
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = shader.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed");
+    }
+    shader
+}
+
+/// [`walk_over_words`] as the console runs it: what thread t stores.
+fn walk_on_the_console(below: u32, last: u32) -> Vec<u32> {
+    (0..64).map(|t| 1000 + if t < below { last } else { 0 }).collect()
+}
+
+/// `shader` ([`walk_over_words`]) run on the hardware device with `s0`, `s1`: the 64 dwords
+/// its threads store, and how many of its lanes left a loop at the loop limit
+/// (`VICTORY_LOOP_CUTS`); None (and a line) without a device that takes it.
+fn walk_on_the_card(shader: &HostShader, below: u32, last: u32) -> Option<(Vec<u32>, u32)> {
+    let Ok(host) = Host::new(false) else {
+        eprintln!("no SM 6.6 hardware device; not run");
+        return None;
+    };
+    let Ok((root, pso)) = host.compute_pipeline(shader) else {
+        eprintln!("the hardware device does not take this program; not run");
+        return None;
+    };
+    let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+    for u in &shader.user_data {
+        if let (RootType::Constants, 0, d @ 0..=1) = (u.root, u.slot, u.dword) {
+            ud[u.index as usize] = [below, last][d as usize];
+        }
+    }
+    let out = host
+        .dispatch(&root, &pso, &Dispatch {
+            roots: vec![(0, Root::Constants(ud))],
+            views: &[View::RawUav(64)],
+            samplers: &[],
+            groups: [1, 1, 1],
+        })
+        .unwrap_or_else(|e| panic!("dispatch failed: {e}"));
+    // (the buffer of cut loops comes after the views' UAVs, when the program counts them)
+    let cuts = out.get(1).map_or(0, |c| c.iter().fold(0u32, |a, &w| a.wrapping_add(w)));
+    Some((out[0].clone(), cuts))
+}
+
+#[test]
+fn a_walk_a_wave_without_lanes_never_leaves_stores_what_the_console_does() {
+    let shader = walk_emitted(true);
+    let before = walk_emitted(false);
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    // (threads below s0 walk, s1 rounds): none (both halves would walk with EXEC clear), the
+    // lower half's alone (the upper one would), both halves, a thread of the upper half alone
+    for (below, last) in [(0u32, 3u32), (16, 2), (64, 5), (40, 1), (33, 4)] {
+        let Some((got, cuts)) = walk_on_the_card(&shader, below, last) else { return };
+        assert_eq!(cuts, 0, "threads below {below} walk {last} rounds: no lane is cut");
+        assert_eq!(got, walk_on_the_console(below, last), "threads below {below} walk {last} rounds");
+    }
+    // the form of before: a wave with no lane in the walk went round it to the loop limit
+    let Some((_, cuts)) = walk_on_the_card(&before, 0, 3) else { return };
+    assert!(cuts > 0, "without the skip a wave with no lane in the walk is cut at the loop limit");
+    eprintln!("ran on the hardware device: every thread stored what the console's does, none cut ({cuts} before)");
+}

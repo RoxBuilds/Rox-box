@@ -22,22 +22,22 @@ use crate::native::RootType;
 /// raw twins of the buffer views start at [`RAW_TWINS`] as the layer's host has them
 /// (`shader.rs` `raw_views`), and the last slot is the null one that indices past the heap
 /// are clamped to.
-const HEAP_VIEWS: u32 = 1 << 17;
+pub(super) const HEAP_VIEWS: u32 = 1 << 17;
 
 /// Where a made-up run's raw twins start.
-const RAW_TWINS: u32 = 1 << 16;
+pub(super) const RAW_TWINS: u32 = 1 << 16;
 
 /// A made-up run's buffers, one a kind of view: 1 MiB of four dwords over and over.
-const BUFFER_BYTES: u64 = 1 << 20;
+pub(super) const BUFFER_BYTES: u64 = 1 << 20;
 
 /// What a made-up run's buffers hold ([`made_up_run`]): the four dwords repeated in the
 /// buffer that constant buffers and root views show, in the one raw buffer views show, in
 /// the one structured buffer views show and in the one typed buffer views show.
-type Fill = [[u32; 4]; 4];
+pub(super) type Fill = [[u32; 4]; 4];
 
 /// A [`Fill`] of hex dwords joined by colons: sixteen, or fewer taken over and over (one
 /// dword everywhere; four: the same four in every buffer).
-fn fill_of(text: &str) -> Fill {
+pub(super) fn fill_of(text: &str) -> Fill {
     let w: Vec<u32> = text.split(':').map(|x| u32::from_str_radix(x.trim().trim_start_matches("0x"), 16).unwrap_or(0)).collect();
     std::array::from_fn(|kind| std::array::from_fn(|k| w[(kind * 4 + k) % w.len()]))
 }
@@ -47,25 +47,25 @@ fn fill_text(fill: &Fill) -> String {
     fill.iter().flatten().map(|w| format!("{w:x}")).collect::<Vec<_>>().join(":")
 }
 
-fn text(e: windows::core::Error) -> String {
+pub(super) fn text(e: windows::core::Error) -> String {
     e.message().to_string()
 }
 
 /// A program translated for a made-up run.
-struct Made {
-    shader: HostShader,
-    views: Vec<HeapView>,
+pub(super) struct Made {
+    pub(super) shader: HostShader,
+    pub(super) views: Vec<HeapView>,
     /// The retry form `emit` gave it ("first": its first translation).
-    form: String,
+    pub(super) form: String,
     /// `dxil_key` of its DXIL.
-    key: u64,
+    pub(super) key: u64,
 }
 
 /// `translate` for a host of 32-lane waves whose view heap is a made-up run's: indices past
 /// it read its null slot and picked buffers are read through their raw twins, as on the
 /// layer's host (the DXIL is therefore not the one a census of the folder hashes, which
 /// translates for a heap without either).
-fn made_up_translation(container: &[u8]) -> Result<Made, crate::ShaderError> {
+pub(super) fn made_up_translation(container: &[u8]) -> Result<Made, crate::ShaderError> {
     let limit = super::shader::view_heap_limit();
     super::shader::set_view_heap_limit(HEAP_VIEWS - 1);
     let twins = super::shader::RAW_VIEWS_HERE.replace(Some(RAW_TWINS));
@@ -84,22 +84,22 @@ fn made_up_translation(container: &[u8]) -> Result<Made, crate::ShaderError> {
 
 /// What a made-up run puts in a slot of its view heap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Slot {
+pub(super) struct Slot {
     /// The DXIL kind of the view (10 typed buffer, 11 raw, 12 structured, 13 constant
     /// buffer; a texture's otherwise) and whether it is an unordered one.
-    kind: u32,
-    uav: bool,
+    pub(super) kind: u32,
+    pub(super) uav: bool,
     /// The second word of the handle's annotation: a typed view's component type and count,
     /// a structure's stride, a constant buffer's size.
-    of: u32,
+    pub(super) of: u32,
     /// Which of the run's four buffers a buffer view shows ([`Fill`]).
-    buffer: usize,
+    pub(super) buffer: usize,
 }
 
 /// The slots of a made-up run's view heap for the descriptors `views` a module takes: one
 /// view a slot (where the module takes a slot as two kinds, the one that is not raw bytes),
 /// and each raw twin shows the buffer of the slot it is the twin of.
-fn slots(views: &[HeapView]) -> BTreeMap<u32, Slot> {
+pub(super) fn slots(views: &[HeapView]) -> BTreeMap<u32, Slot> {
     let buffer_of = |kind: u32| match kind {
         13 => 0,
         11 => 1,

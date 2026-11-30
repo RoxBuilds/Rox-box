@@ -712,7 +712,9 @@ impl Module {
     /// `createHandleFromHeap` with its index worked out from constants and the user-data
     /// dwords `user` gives (the constant buffer at `b0`), and what its handle is annotated as.
     pub(crate) fn heap_views(&self, user: &dyn Fn(u32) -> u32) -> Vec<HeapView> {
-        let name = |f: u32| self.funcs[f as usize].name.as_str();
+        // (a call of a function of the module's own, as a lane-serial program makes, is not
+        // one of `funcs`)
+        let name = |f: u32| self.funcs.get(f as usize).map_or("", |f| f.name.as_str());
         let mut out = Vec::new();
         for (i, inst) in self.insts.iter().enumerate() {
             let Op::Call(f, args) = &inst.op else { continue };
