@@ -165,12 +165,24 @@ geometry).
   The log names each such program once.
 - **Unmapped-page reads:** Reads from unmapped virtual pages return 0 and stores
   are dropped safely instead of faulting the GPU.
-- **Unresolved indirect-descriptor trace variants:** A small subset of shaders
-  indexing BVH addresses indirectly from descriptor tables are currently skipped
-  (the translator says `emit: a descriptor read only as data`: a buffer view
-  picked from a table by a computed index, whose address the program takes
-  to walk the structure behind it; the host gives a view's address only for
-  views it can name before the dispatch).
+- **Structure views picked by a computed index:** a tracer that picks the
+  view of the structure it walks from a table, or from the view heap itself,
+  at an offset it computes, and takes only the view's address (the
+  shadow passes some titles have), reads that
+  address from a table the host keeps by heap slot (`SLOT_TABLE_ADDRESSES`,
+  `VICTORY_TABLE_VIEW_ADDRESSES`, on). `=0` gives the old translation, in
+  which they do not translate (`emit: a descriptor read only as data`).
+  The host cannot name the structure before the dispatch, so its pages come
+  from the faults (a frame late) where no other program named them first.
+- **Pages reached only through pointers:** a page of title memory by address
+  that no dispatch names is looked at again only by the sweep (one page in
+  128 a frame), and a page a dispatch names is taken when the dispatch is
+  recorded. `VICTORY_RT_REFRESH=1` (off) takes every held page the title wrote
+  since it was last taken at each submission that uses title memory by
+  address.
+- **Which loop was cut:** the log's line of cut loops names, per pipeline, the
+  code offset of the loop head its lanes were last cut at
+  (`VICTORY_LOOP_CUT_HEADS`, on with `VICTORY_LOOP_CUTS`).
 
 ## With the builder off: every structure is empty
 

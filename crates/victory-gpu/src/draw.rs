@@ -1920,6 +1920,27 @@ impl State {
                         }
                         continue;
                     }
+                    if srv && slot == victory_shader::emit::SLOT_TABLE_ADDRESSES {
+                        // Ours: the title addresses of the views by heap slot,
+                        // for a shader that takes the address of a view it
+                        // picks from a table by a computed index.
+                        match self.heap_addresses(list) {
+                            // SAFETY: an open list; the table lives as long
+                            // as the heap the list holds.
+                            Some(gpu) => unsafe {
+                                if compute {
+                                    l.SetComputeRootShaderResourceView(param, gpu);
+                                } else {
+                                    l.SetGraphicsRootShaderResourceView(param, gpu);
+                                }
+                            },
+                            None => {
+                                once!("a shader takes the addresses of views of its tables without a view heap set");
+                                return false;
+                            }
+                        }
+                        continue;
+                    }
                     let tabled = srv && crate::pipeline::host::bounded_root_srvs();
                     let Some(&Root::View(address)) = self.roots_ref(compute).get(usize::from(slot))
                     else {
@@ -2332,6 +2353,25 @@ impl State {
     /// After upstream GPL-3.0 fork, commit f4b48ad766dd "Publish the pareto-residency
     /// Windows build and portable launcher": `heap_strides`. Here: the same, with a key of its own for the list's
     /// hold on the table.
+    /// The GPU address of the bound view heap's table of view addresses by
+    /// slot (`SLOT_TABLE_ADDRESSES`), held by `list`.
+    fn heap_addresses(&self, list: &HostList) -> Option<u64> {
+        let heap = self
+            .heaps
+            .iter()
+            .filter(|&&h| h != 0)
+            .map(|&h| crate::descriptor::heap(h as This))
+            .find(|h| !h.samplers())?;
+        let host = heap.host()?;
+        let (gpu, buffer) = host.addresses_table()?;
+        // (A key of its own: `heap_buffers` and `heap_strides` have theirs.)
+        const ONCE: usize = usize::MAX - 0x5d;
+        if list.first_use(ONCE) {
+            list.keep(buffer);
+        }
+        Some(gpu)
+    }
+
     fn heap_strides(&self, list: &HostList) -> Option<u64> {
         let heap = self
             .heaps

@@ -1495,7 +1495,7 @@ impl Host {
             // The buffer of cut loops, when the program counts them: zeroed,
             // and returned after the views' UAVs.
             if let Some(param) = loop_cuts_param(root) {
-                let n = super::LOOP_CUTS;
+                let n = super::LOOP_CUT_BUFFER;
                 let bytes = u64::from(n) * 4;
                 let b = make(
                     D3D12_HEAP_TYPE_DEFAULT,

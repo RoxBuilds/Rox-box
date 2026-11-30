@@ -30,6 +30,15 @@ pub const SLOT_STRIDES: u8 = 255;
 /// whole heap's buffer views ready. After upstream GPL-3.0 fork (upstream's fork of
 /// upstream GPL-3.0 fork, GPL-3.0), commit f4b48ad766dd.
 pub const SLOT_TABLE_STRIDES: u8 = 252;
+/// The root SRV `t<SLOT_TABLE_ADDRESSES>` in [`ROOT_CBV_SPACE`] of a shader
+/// that takes the address of a buffer view it picks from a descriptor table
+/// by an index it computes (a ray-tracing structure's view, whose address the
+/// code walks from): a raw buffer of [`SLOT_STRIDES_COUNT`] pairs of dwords
+/// the host keeps, pair `i` the title address the view at heap slot `i`
+/// starts at (0: none, or not a buffer's or a structure's view). The console's
+/// descriptor holds that address; the host's has none the shader can read.
+/// See `super::table_view_addresses`.
+pub const SLOT_TABLE_ADDRESSES: u8 = 250;
 /// The bits of a [`SLOT_STRIDES`] dword that hold the stride.
 pub const VIEW_STRIDE_BITS: u32 = (1 << 30) - 1;
 /// In a [`SLOT_STRIDES`] dword: a typed buffer view of an integer format
@@ -75,8 +84,12 @@ pub const MEMORY_FAULTS: u32 = 4096;
 /// which the host reads once a second to say which pipelines' loops were cut
 /// short (a group whose loop is cut stores nothing after it).
 pub const SLOT_LOOP_CUTS: u8 = 251;
-/// Dwords of the [`SLOT_LOOP_CUTS`] buffer; dword 0 is [`BAIL_WORD`].
+/// Dwords of the [`SLOT_LOOP_CUTS`] buffer's counts; dword 0 is [`BAIL_WORD`].
 pub const LOOP_CUTS: u32 = 4096;
+/// Dwords of the whole [`SLOT_LOOP_CUTS`] buffer: after the counts, at
+/// [`LOOP_CUTS`] + a program's dword, the code offset plus 1 of the loop head
+/// a lane of that program was last cut at (`super::loop_cut_heads`; 0: none).
+pub const LOOP_CUT_BUFFER: u32 = 2 * LOOP_CUTS;
 /// The dword of the [`SLOT_LOOP_CUTS`] buffer no program counts at: the
 /// host's bail word (`super::card_bail`), not 0 while the card is stuck.
 pub const BAIL_WORD: u32 = 0;
