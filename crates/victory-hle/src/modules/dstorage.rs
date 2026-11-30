@@ -35,6 +35,9 @@ use super::xasync::{E_INVALIDARG, E_NOTIMPL, E_PENDING};
 use super::xgameruntime::{Guid, HRESULT, Methods, Object, S_OK, add_ref, missing, put};
 use crate::{HleModule, hle_export};
 
+pub mod meter;
+use meter::C;
+
 /// The factory interface the title asks for.
 const FACTORY: Guid = Guid::new(
     0x6295_9d11,
@@ -174,9 +177,10 @@ extern "system" fn create_status_array(
     );
     let entries = (0..capacity).map(|_| AtomicI32::new(S_OK)).collect();
     let written = (0..capacity).map(|_| AtomicU64::new(0)).collect();
+    let written_us = (0..capacity).map(|_| AtomicU64::new(0)).collect();
     let array = Instance::create(
         Object::new("dstorage status array", &STATUS_VTABLE),
-        StatusArray { entries, written },
+        StatusArray { entries, written, written_us },
     );
     put(out, array)
 }
@@ -466,6 +470,8 @@ struct StatusArray {
     /// For the log: when each entry was written ([`stream_log::now`]); 0
     /// once the title has seen it.
     written: Box<[AtomicU64]>,
+    /// The same for [`meter`] ([`meter::now_us`]), kept always.
+    written_us: Box<[AtomicU64]>,
 }
 
 type Array = *mut Instance<StatusArray>;
@@ -484,6 +490,13 @@ extern "system" fn status_result(this: Array, index: u32) -> HRESULT {
 /// reads the result itself.
 extern "system" fn is_complete(this: Array, index: u32) -> bool {
     let done = status_result(this, index) != E_PENDING;
+    if done {
+        // SAFETY: as above.
+        let written = &unsafe { &*this }.state.written_us;
+        if let Some(at) = written.get(index as usize).map(|w| w.swap(0, Ordering::Relaxed)).filter(|&at| at != 0) {
+            meter::SEEN.note(meter::now_us().saturating_sub(at));
+        }
+    }
     if done && stream_log::on() {
         // SAFETY: as above.
         let written = &unsafe { &*this }.state.written;
@@ -764,8 +777,37 @@ pub(crate) mod stream_log {
     }
 }
 
+/// The workers' priority (`VICTORY_DSTORAGE_PRIORITY`): `below` (below
+/// normal), `lowest`, or `normal` (as before, and when unset or anything
+/// else).
+///
+/// The console inflates and unpacks in hardware beside its cores; here 24
+/// workers do it on the cores the title's own threads and ours need. A
+/// burst of requests (every cut of a scene streams its models at once) can
+/// keep every core busy for a while, and a frame's threads then wait for a
+/// core. Below normal, the workers take what the frame's threads leave, but
+/// also what every other program leaves: in the request path's bench, beside
+/// other programs' builds, batches then waited up to 9 s (against 0.1 s at
+/// normal), which is why [`decoders`] is the default way and this is not.
+fn worker_priority() -> i32 {
+    use windows_sys::Win32::System::Threading::{THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_LOWEST, THREAD_PRIORITY_NORMAL};
+    static PRIORITY: OnceLock<i32> = OnceLock::new();
+    *PRIORITY.get_or_init(|| {
+        let (name, priority) = match std::env::var("VICTORY_DSTORAGE_PRIORITY").as_deref().map(str::trim) {
+            Ok("below") => ("below", THREAD_PRIORITY_BELOW_NORMAL),
+            Ok("lowest") => ("lowest", THREAD_PRIORITY_LOWEST),
+            _ => ("normal", THREAD_PRIORITY_NORMAL),
+        };
+        tracing::info!(priority = name, "dstorage: the workers' priority (VICTORY_DSTORAGE_PRIORITY)");
+        priority
+    })
+}
+
 /// A worker: runs the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler) {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
+    // SAFETY: plain calls on this thread.
+    unsafe { SetThreadPriority(GetCurrentThread(), worker_priority()) };
     let mut lanes = scheduler.lock();
     loop {
         let Some(job) = lanes.start() else {
@@ -774,10 +816,12 @@ fn work(scheduler: &'static Scheduler) {
         };
         drop(lanes);
         let started = std::time::Instant::now();
+        let started_us = meter::now_us();
         let traced = Traced::start(&job);
         let reading = victory_gpu::timeline::span("streaming: a request");
         let result = execute(&job.request);
         reading.end();
+        metered(&job, started_us, &result);
         walls_request(&job.request, &result, started);
         stream_log::request(&job, started, &result);
         if let Some(traced) = traced {
@@ -791,6 +835,121 @@ fn work(scheduler: &'static Scheduler) {
         }
         scheduler.finished.notify_all();
     }
+}
+
+/// A request done, for [`meter`]: started at `started_us`.
+fn metered(job: &Job, started_us: u64, result: &Result<(), HRESULT>) {
+    let r = &job.request;
+    let done = meter::now_us();
+    let submitted = job.note.submitted_us.min(started_us);
+    let latency = done.saturating_sub(submitted);
+    meter::WAITED.note(started_us.saturating_sub(submitted));
+    meter::RAN.note(done.saturating_sub(started_us));
+    meter::LATENCY.note(latency);
+    meter::frame_most(0, latency);
+    meter::outstanding(-1);
+    meter::add(C::Requests, 1);
+    let bc = r.options & BCPACK != 0;
+    let codec = match (r.options & ZLIB != 0, bc) {
+        (false, false) => C::Raw,
+        (true, false) => C::Zlib,
+        (false, true) => C::Bcpack,
+        (true, true) => C::ZlibBcpack,
+    };
+    meter::add(codec, 1);
+    if r.options & PAGE_DESTINATION != 0 {
+        meter::add(C::ToPages, 1);
+    }
+    let source = u64::from(r.source_size);
+    if r.options & MEMORY_SOURCE != 0 {
+        meter::add(C::FromMemory, 1);
+        meter::add(C::MemoryBytes, source);
+    } else {
+        meter::add(C::ReadBytes, source);
+    }
+    if result.is_err() {
+        meter::add(C::Failed, 1);
+        return;
+    }
+    let written = u64::from(r.destination_size);
+    meter::add(C::WrittenBytes, written);
+    match codec {
+        C::Zlib => meter::add(C::InflatedBytes, written),
+        C::ZlibBcpack => {
+            meter::add(C::InflatedBytes, u64::from(r.intermediate_size));
+            meter::add(C::UnpackedBytes, written);
+        }
+        C::Bcpack => meter::add(C::UnpackedBytes, written),
+        _ => {}
+    }
+}
+
+/// How many workers inflate or unpack at once (`VICTORY_DSTORAGE_DECODERS`:
+/// a number from 1 up; `0`: as many as there are workers, as before; unset:
+/// half the PC's logical processors, at least 4). Reads, which wait for the
+/// disk and not for a core, are not limited; the time a request waits for
+/// its turn is counted (`[streaming]`'s `decode_wait_ms`).
+///
+/// The console inflates and unpacks in hardware beside its cores; here the
+/// workers, one for each of the PC's logical processors, do it on the cores
+/// the title's own threads and ours need. A burst of requests (every cut of
+/// a scene streams its models at once) keeps all of them busy. In the
+/// request path's bench (`request_path_bench`, streaming as fast as it can),
+/// six threads of a frame, each with 10 ms of work every 33 ms, took 12 ms
+/// for it at the median and 23 at the 99th percentile with nothing
+/// streaming, 26 and 52 while all 24 workers inflated, 17 and 37 with 12 at
+/// once, 13 and 19 with 8; the workers still wrote 4.1, 3.2 and 2.4 GB a
+/// second. (Below-normal workers, the other way to leave the frame its
+/// cores, were starved for seconds by other programs:
+/// `VICTORY_DSTORAGE_PRIORITY`.)
+fn decoders() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| {
+        let half = (std::thread::available_parallelism().map_or(4, |n| n.get()) / 2).max(4);
+        let n = std::env::var("VICTORY_DSTORAGE_DECODERS").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(half);
+        tracing::info!(decoders = n, "dstorage: workers inflating or unpacking at once (VICTORY_DSTORAGE_DECODERS; 0: all)");
+        n
+    })
+}
+
+/// Workers inflating or unpacking now ([`decoders`]).
+static DECODING: Mutex<usize> = Mutex::new(0);
+static DECODED: Condvar = Condvar::new();
+
+/// Runs `f` (inflating or unpacking) once fewer than [`decoders`] workers do.
+fn decoding<T>(f: impl FnOnce() -> T) -> T {
+    let most = decoders();
+    if most == 0 {
+        return f();
+    }
+    {
+        let mut n = DECODING.lock().unwrap_or_else(|e| e.into_inner());
+        if *n >= most {
+            let waited = std::time::Instant::now();
+            while *n >= most {
+                n = DECODED.wait(n).unwrap_or_else(|e| e.into_inner());
+            }
+            meter::add(C::DecodeWaitUs, waited.elapsed().as_micros() as u64);
+        }
+        *n += 1;
+    }
+    struct Done;
+    impl Drop for Done {
+        fn drop(&mut self) {
+            *DECODING.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+            DECODED.notify_one();
+        }
+    }
+    let _done = Done;
+    f()
+}
+
+/// Runs `f`, its microseconds added to `c`.
+fn timed<T>(c: C, f: impl FnOnce() -> T) -> T {
+    let started = std::time::Instant::now();
+    let done = f();
+    meter::add(c, started.elapsed().as_micros() as u64);
+    done
 }
 
 impl Lanes {
@@ -841,6 +1000,9 @@ impl Lanes {
         let &(seq, Read { request, note }) = lane.reads.front()?;
         let staging = staging_bytes(&request);
         if self.staged > 0 && self.staged + staging > self.staging {
+            if !self.starved {
+                meter::add(C::StagingWaits, 1);
+            }
             self.starved = true;
             self.refused += 1;
             return None;
@@ -895,17 +1057,27 @@ impl Lanes {
             lane.clock = lane.clock.max(self.lane_now[class]);
         }
         trace_batch(id, &lane.unsubmitted, early);
+        let now = meter::now_us();
+        let mut reads = 0;
         for command in std::mem::take(&mut lane.unsubmitted) {
             let seq = self.next_seq;
             self.next_seq += 1;
             match command {
                 Command::Read(mut read) => {
                     read.note.submitted(&read.request, early);
+                    read.note.submitted_us = now;
                     lane.reads.push_back((seq, read));
+                    reads += 1;
                 }
-                Command::Status(status) => lane.statuses.push_back((seq, status)),
+                Command::Status(mut status) => {
+                    status.submitted_us = now;
+                    lane.statuses.push_back((seq, status));
+                }
             }
         }
+        meter::add(C::Submits, 1);
+        meter::add(C::Submitted, reads);
+        meter::outstanding(reads as i64);
         lane.flush();
     }
 }
@@ -949,6 +1121,12 @@ impl Lane {
                 stream_log::line(format_args!("S\t{:x}\t{seq}\t{}\t{at}", status.array as usize, status.enqueued));
                 status.written().store(at, Ordering::Relaxed);
             }
+            let now = meter::now_us();
+            let took = now.saturating_sub(status.submitted_us);
+            meter::STATUS.note(took);
+            meter::frame_most(1, took);
+            meter::add(C::Statuses, 1);
+            status.written_us().store(now, Ordering::Relaxed);
             status
                 .entry()
                 .store(first.unwrap_or(S_OK), Ordering::Release);
@@ -980,6 +1158,7 @@ fn close_lane(id: u64) {
     };
     lane.closed = true;
     lane.unsubmitted.clear();
+    meter::outstanding(-(lane.reads.len() as i64));
     lane.reads.clear();
     lane.statuses.clear(); // releases their arrays
     while lanes.lanes.get(&id).is_some_and(|l| !l.running.is_empty()) {
@@ -1061,6 +1240,8 @@ struct Note {
     at_submit: u64,
     /// Started before the title's submit.
     early: bool,
+    /// When submitted ([`meter::now_us`]), always.
+    submitted_us: u64,
 }
 
 impl Note {
@@ -1237,6 +1418,8 @@ struct Status {
     index: u32,
     /// For the log.
     enqueued: u64,
+    /// When submitted ([`meter::now_us`]).
+    submitted_us: u64,
 }
 
 impl Drop for Status {
@@ -1254,6 +1437,11 @@ impl Status {
     fn written(&self) -> &AtomicU64 {
         // SAFETY: as above.
         &unsafe { &*self.array }.state.written[self.index as usize]
+    }
+
+    fn written_us(&self) -> &AtomicU64 {
+        // SAFETY: as above.
+        &unsafe { &*self.array }.state.written_us[self.index as usize]
     }
 }
 
@@ -1278,7 +1466,7 @@ extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
     entry.store(E_PENDING, Ordering::Release);
     add_ref_instance(array);
     let enqueued = stream_log::now();
-    queue(this, Command::Status(Status { array, index, enqueued }));
+    queue(this, Command::Status(Status { array, index, enqueued, submitted_us: 0 }));
 }
 
 /// Whether a queue submits itself once half of it is enqueued
@@ -1393,22 +1581,34 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
             .map_err(|hr| fail(hr, "copying"));
     }
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
-    let source = read_source(request).map_err(|hr| fail(hr, "reading the source"))?;
-    // The console's order: zlib first, then BCPack.
-    let source = if bc != 0 && options & ZLIB != 0 {
-        let mut packed = vec![0; request.intermediate_size as usize];
-        let n = inflate(&source, &mut packed).map_err(|hr| fail(hr, "zlib"))?;
-        packed.truncate(n);
-        Cow::Owned(packed)
-    } else {
-        source
+    // The source, inflated (the console's order: zlib first, then BCPack)
+    // into the destination, or into a buffer that BCPack unpacks from.
+    let land = |source: &[u8]| -> Result<(), HRESULT> {
+        let unpack = |packed: &[u8]| {
+            into_destination(request, size, |out| match tables {
+                Some(tables) => decoding(|| timed(C::BcpackUs, || bcpack::decode(bc, packed, out, tables)))
+                    .map(|()| out.len())
+                    .map_err(|e| fail(INVALID_DATA, &e.to_string())),
+                None => decoding(|| timed(C::InflateUs, || inflate(packed, out))).map_err(|hr| fail(hr, "zlib")),
+            })
+        };
+        if bc != 0 && options & ZLIB != 0 {
+            with_buffer(&PACKED, request.intermediate_size as usize, |packed| {
+                let n = decoding(|| timed(C::InflateUs, || inflate(source, packed))).map_err(|hr| fail(hr, "zlib"))?;
+                unpack(&packed[..n])
+            })
+        } else {
+            unpack(source)
+        }
     };
-    into_destination(request, size, |out| match tables {
-        Some(tables) => bcpack::decode(bc, &source, out, tables)
-            .map(|()| out.len())
-            .map_err(|e| fail(INVALID_DATA, &e.to_string())),
-        None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
-    })?;
+    if options & MEMORY_SOURCE != 0 {
+        land(&read_source(request).map_err(|hr| fail(hr, "reading the source"))?)?;
+    } else {
+        with_buffer(&SOURCE, request.source_size as usize, |source| {
+            read_into(request, source).map_err(|hr| fail(hr, "reading the source"))?;
+            land(source)
+        })?;
+    }
     tracing::trace!(
         options = format_args!("{options:#x}"),
         offset = request.offset,
@@ -1506,6 +1706,47 @@ fn load_bcpack_tables() -> Result<Tables, String> {
     Tables::parse(&bytes).map_err(|e| e.to_string())
 }
 
+/// Whether a worker keeps the buffers a compressed request is read and
+/// inflated into for its next request (`VICTORY_DSTORAGE_REUSE`, on unless
+/// `0`; `0`: new ones for every request, as before), up to [`KEPT_BUFFER`]
+/// bytes each.
+///
+/// A new buffer of half a megabyte or more is new memory from the system:
+/// its pages are made and zeroed as the read first touches them, and given
+/// back after. On a PC short of memory (run 19: 4 MiB free at the lowest)
+/// every such page is one the system must first take from something else.
+fn reuse() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DSTORAGE_REUSE").is_none_or(|v| v != "0"))
+}
+
+/// The largest buffer a worker keeps ([`reuse`]): with 24 workers and two
+/// buffers each, 96 MiB at most.
+const KEPT_BUFFER: usize = 2 << 20;
+
+type Buffer = std::thread::LocalKey<std::cell::RefCell<Vec<u8>>>;
+
+thread_local! {
+    /// A worker's buffers ([`reuse`]): the source read from a file, and
+    /// what zlib gives BCPack.
+    static SOURCE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    static PACKED: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Runs `f` on `len` bytes of `kept` ([`reuse`]), or of a new buffer. What
+/// a kept one held before is there still: `f` writes before it reads.
+fn with_buffer<R>(kept: &'static Buffer, len: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
+    if !reuse() || len > KEPT_BUFFER {
+        return f(&mut vec![0; len]);
+    }
+    kept.with_borrow_mut(|buffer| {
+        if buffer.len() < len {
+            buffer.resize(len, 0);
+        }
+        f(&mut buffer[..len])
+    })
+}
+
 /// A compressed request's source: borrowed from memory, or read from the
 /// file.
 fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
@@ -1571,6 +1812,7 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         victory_gpu::kernel_will_write(out.as_ptr() as usize + done, out.len() - done);
     };
     READING.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    meter::add(C::ReadingUs, started.elapsed().as_micros() as u64);
     result
 }
 
@@ -1588,19 +1830,21 @@ fn into_destination(
         // Raw reads land through the kernel, which does not fault into the
         // GPU side's guard on title buffers; open them first, and until the
         // bytes are there.
-        let writing = victory_gpu::kernel_writing(request.destination as usize, len);
+        let writing = timed(C::LandUs, || victory_gpu::kernel_writing(request.destination as usize, len));
         // SAFETY: the title's destination holds `destination_size` bytes, at
         // least `len`, and nothing else writes it until completion.
         let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };
         let filled = fill(out).map(drop);
-        drop(writing);
-        // Again now that the bytes are there: a texture looked at in between
-        // was uploaded without them (`xmem::pages_written`).
-        if super::xmem::stream_notice() {
-            victory_gpu::kernel_will_write(request.destination as usize, len);
-        } else {
-            victory_gpu::title_memory_written(request.destination as usize, len, false);
-        }
+        timed(C::LandUs, || {
+            drop(writing);
+            // Again now that the bytes are there: a texture looked at in
+            // between was uploaded without them (`xmem::pages_written`).
+            if super::xmem::stream_notice() {
+                victory_gpu::kernel_will_write(request.destination as usize, len);
+            } else {
+                victory_gpu::title_memory_written(request.destination as usize, len, false);
+            }
+        });
         return filled;
     }
     let offset = (request.page_offset & 0xffff) as usize;
@@ -1638,9 +1882,9 @@ fn into_pages(
 ) -> Result<(), HRESULT> {
     // Consecutive pages of one allocation (the usual case): written in
     // place through one view.
-    if let Some(mut window) = super::xmem::page_window(pages, offset, len) {
+    if let Some(mut window) = timed(C::LandUs, || super::xmem::page_window(pages, offset, len)) {
         let filled = fill(window.bytes()).map(drop);
-        super::xmem::pages_written(pages, offset, len);
+        timed(C::LandUs, || super::xmem::pages_written(pages, offset, len));
         return filled;
     }
     let mut data = vec![0; len];
@@ -1661,7 +1905,7 @@ fn into_pages(
         written = super::xmem::write_physical(pages, offset, &data[..n]);
     }
     if written {
-        super::xmem::pages_written(pages, offset, n);
+        timed(C::LandUs, || super::xmem::pages_written(pages, offset, n));
         if tries > 0 {
             tracing::info!(offset, len, tries, "dstorage: a destination's physical pages written after a retry");
         }
@@ -2164,6 +2408,257 @@ mod tests {
         }
     }
 
+    /// The request path with no title data: streaming "devices" as the
+    /// title has them (a queue of 4,159 entries at the highest priority and
+    /// a status array of one each), each a thread that enqueues a batch,
+    /// its status entry, submits, and polls the entry as the title does
+    /// (`Sleep(1)`), again and again; a mix of zlib reads into memory, raw
+    /// reads, and zlib reads into consecutive physical pages; optionally a
+    /// thread mapping pages as the title's streaming thread does between
+    /// batches, and one holding the lock that reads of title memory in place
+    /// take, as a texture refresh does. Prints batches a second, MB written a
+    /// second, the batch latency (submit to the title seeing its entry), and
+    /// the streaming meter's figures.
+    ///
+    /// The file is in the host's cache after it is written: this measures
+    /// the CPU's part of the path, not the disk.
+    ///
+    /// `cargo test --release -p victory-hle --lib request_path_bench -- --ignored --nocapture`;
+    /// `VICTORY_BENCH_SECONDS` (default 6), `VICTORY_BENCH_DEVICES` (4),
+    /// `VICTORY_BENCH_BATCH` (64 requests), `VICTORY_BENCH_MAPPER=1` (the
+    /// mapping thread), `VICTORY_BENCH_READER_MS=<n>` (the lock held n ms at a
+    /// time, with 1 ms between), `VICTORY_BENCH_FRAME_MS=<n>` (threads of
+    /// the title's frame, `VICTORY_BENCH_FRAME_THREADS` of them, 6 unless
+    /// set, each doing n ms of work, as timed with nothing else running,
+    /// every 33 ms: how long that work takes while the title streams is
+    /// what streaming costs its frames).
+    #[test]
+    #[ignore = "a benchmark"]
+    fn request_path_bench() {
+        use crate::modules::xmem;
+        let env = |name: &str, default: u64| std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default);
+        let seconds = env("VICTORY_BENCH_SECONDS", 6);
+        let devices = env("VICTORY_BENCH_DEVICES", 4) as usize;
+        let batch = env("VICTORY_BENCH_BATCH", 64) as usize;
+        let mapper = env("VICTORY_BENCH_MAPPER", 0) != 0;
+        let reader_ms = env("VICTORY_BENCH_READER_MS", 0);
+        let frame_ms = env("VICTORY_BENCH_FRAME_MS", 0);
+        let frame_threads = env("VICTORY_BENCH_FRAME_THREADS", 6) as usize;
+        // The frame's work: rounds of a hash, as many as take `frame_ms`
+        // here before anything streams.
+        let work = |rounds: u64| (0..rounds).fold(0x1234_5678_u64, |h, i| (h ^ i).wrapping_mul(0x100_0000_01b3).rotate_left(7));
+        let rounds = if frame_ms > 0 {
+            let began = Instant::now();
+            let mut rounds = 0u64;
+            while began.elapsed() < Duration::from_millis(frame_ms * 4) {
+                std::hint::black_box(work(10_000));
+                rounds += 10_000;
+            }
+            rounds / 4
+        } else {
+            0
+        };
+        let frames = Mutex::new(Vec::new());
+
+        // Data that compresses about 2:1, as packed assets do: runs of a
+        // byte between bytes of noise.
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut noise = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        const SMALL: usize = 64 << 10;
+        const LARGE: usize = 1 << 20;
+        const RAW: usize = 48 << 10;
+        let plain = |n: usize, noise: &mut dyn FnMut() -> u64| -> Vec<u8> {
+            let mut out = Vec::with_capacity(n);
+            while out.len() < n {
+                let r = noise();
+                if r & 1 == 0 {
+                    out.extend(std::iter::repeat_n((r >> 8) as u8, (r >> 16) as usize % 24 + 1));
+                } else {
+                    out.extend_from_slice(&r.to_le_bytes());
+                }
+            }
+            out.truncate(n);
+            out
+        };
+        // The file: 32 small and 8 large zlib streams, then 16 MiB raw.
+        let mut contents = Vec::new();
+        let mut small = Vec::new();
+        let mut large = Vec::new();
+        for (kind, n, count) in [(0, SMALL, 32), (1, LARGE, 8)] {
+            for _ in 0..count {
+                let packed = compress_zlib(&plain(n, &mut noise));
+                let entry = (contents.len() as u64, packed.len());
+                contents.extend_from_slice(&packed);
+                if kind == 0 { small.push(entry) } else { large.push(entry) }
+            }
+        }
+        let raw_at = contents.len() as u64;
+        contents.extend(plain(16 << 20, &mut noise));
+        let (_dir, file) = file_with(&contents);
+        let file = file as usize;
+        println!(
+            "bench: {devices} devices, batches of {batch}, {seconds} s, mapper {mapper}, reader {reader_ms} ms; \
+             zlib {:.2}:1",
+            (32 * SMALL + 8 * LARGE) as f64 / raw_at as f64
+        );
+
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let batches = AtomicU64::new(0);
+        let bytes = AtomicU64::new(0);
+        let latencies = Mutex::new(Vec::new());
+        let maps = AtomicU64::new(0);
+        std::thread::scope(|s| {
+            if mapper {
+                s.spawn(|| {
+                    let mut pages = [0usize; 16];
+                    let mut n = 16;
+                    assert_eq!(xmem::XMemAllocatePhysicalPages(0, &mut n, pages.as_mut_ptr()), 1);
+                    let at = xmem::XMemVirtualAlloc(std::ptr::null_mut(), 16 * PAGE, 0x2000 | 0x2040_0000, 0, 0x04);
+                    assert!(!at.is_null());
+                    while !stop.load(Ordering::Relaxed) {
+                        assert_eq!(xmem::XMemMapPhysicalPages(at, 16, pages.as_ptr()), at);
+                        assert_eq!(xmem::XMemMapPhysicalPages(at, 16, std::ptr::null()), at);
+                        maps.fetch_add(1, Ordering::Relaxed);
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                });
+            }
+            for _ in 0..if rounds > 0 { frame_threads } else { 0 } {
+                let (stop, frames, work) = (&stop, &frames, &work);
+                s.spawn(move || {
+                    let mut mine = Vec::new();
+                    while !stop.load(Ordering::Relaxed) {
+                        let began = Instant::now();
+                        std::hint::black_box(work(rounds));
+                        let took = began.elapsed();
+                        mine.push(took.as_micros() as u64);
+                        std::thread::sleep(Duration::from_millis(33).saturating_sub(took));
+                    }
+                    frames.lock().unwrap().extend(mine);
+                });
+            }
+            if reader_ms > 0 {
+                s.spawn(|| {
+                    while !stop.load(Ordering::Relaxed) {
+                        {
+                            let _reading = victory_gpu::title_memory_reading();
+                            let until = Instant::now() + Duration::from_millis(reader_ms);
+                            while Instant::now() < until {
+                                std::hint::spin_loop();
+                            }
+                        }
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                });
+            }
+            for device in 0..devices {
+                let (stop, batches, bytes, latencies, small, large) = (&stop, &batches, &bytes, &latencies, &small, &large);
+                s.spawn(move || {
+                    let create: extern "system" fn(*mut c_void, *const QueueDesc, *const Guid, Out) -> HRESULT =
+                        call(factory(), 0x50);
+                    let desc = QueueDesc { source_type: 0, capacity: 4159, priority: 2, name: c"bench".as_ptr(), unknown: 1 };
+                    let mut queue = std::ptr::null_mut();
+                    assert_eq!(create(factory(), &desc, std::ptr::null(), &mut queue), S_OK);
+                    let array = status_array(1);
+                    let done: extern "system" fn(*mut c_void, u32) -> bool = call(array, 0x18);
+                    // Destinations: memory for every request of a batch, and
+                    // 16 consecutive physical pages for each large one.
+                    let mut memory = vec![0u8; batch * LARGE];
+                    let mut pages = vec![0usize; batch * 16];
+                    let mut n = pages.len();
+                    assert_eq!(xmem::XMemAllocatePhysicalPages(0, &mut n, pages.as_mut_ptr()), 1);
+                    let file = file as *const c_void;
+                    let mut i = device;
+                    let mut mine = Vec::new();
+                    while !stop.load(Ordering::Relaxed) {
+                        let began = Instant::now();
+                        let mut out = 0;
+                        for k in 0..batch {
+                            i += 1;
+                            let at = memory[k * LARGE..].as_mut_ptr().cast();
+                            let r = match i % 8 {
+                                0 => {
+                                    let (offset, len) = large[i / 8 % large.len()];
+                                    out += LARGE;
+                                    let list = pages[k * 16..].as_mut_ptr().cast();
+                                    request(ZLIB | PAGE_DESTINATION, list, LARGE, file, offset, len)
+                                }
+                                1 | 2 => {
+                                    out += RAW;
+                                    let offset = raw_at + (i as u64 * 4096) % ((16 << 20) - RAW as u64);
+                                    request(0, at, RAW, file, offset, RAW)
+                                }
+                                _ => {
+                                    let (offset, len) = small[i % small.len()];
+                                    out += SMALL;
+                                    request(ZLIB, at, SMALL, file, offset, len)
+                                }
+                            };
+                            enqueue(queue, &r);
+                        }
+                        enqueue_status(queue, array, 0);
+                        void(queue, 0x30);
+                        while !done(array, 0) {
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                        assert_eq!(result(array, 0), S_OK);
+                        mine.push(began.elapsed().as_micros() as u64);
+                        batches.fetch_add(1, Ordering::Relaxed);
+                        bytes.fetch_add(out as u64, Ordering::Relaxed);
+                    }
+                    void(queue, 0x40);
+                    assert_eq!(xmem::XMemFreePhysicalPages(pages.len(), pages.as_ptr()), 1);
+                    latencies.lock().unwrap().extend(mine);
+                });
+            }
+            std::thread::sleep(Duration::from_secs(seconds));
+            stop.store(true, Ordering::Relaxed);
+        });
+        let mut f = frames.into_inner().unwrap();
+        f.sort_unstable();
+        if !f.is_empty() {
+            let at = |p: usize| f[(f.len() * p / 1000).min(f.len() - 1)] as f64 / 1e3;
+            println!(
+                "bench: the frame's {frame_ms} ms of work took p50 {:.1} p99 {:.1} most {:.1} ms ({} frames)",
+                at(500),
+                at(990),
+                f[f.len() - 1] as f64 / 1e3,
+                f.len()
+            );
+        }
+        let mut l = latencies.into_inner().unwrap();
+        l.sort_unstable();
+        let at = |p: usize| l.get((l.len() * p / 1000).min(l.len().saturating_sub(1))).copied().unwrap_or(0) as f64 / 1e3;
+        let t = meter::totals();
+        let key = |name: &str| {
+            let i = victory_loader::report::STREAMING_KEYS.iter().position(|k| k.0 == name).unwrap();
+            t[i] as f64 / 1e3
+        };
+        println!(
+            "bench: {:.1} batches/s, {:.0} MB/s written; batch p50 {:.2} p99 {:.2} most {:.2} ms; requests p50 {:.2} p99 {:.2} ms, \
+             waiting to start p99 {:.2} ms; workers' ms reading {:.0}, inflating {:.0}, landing {:.0}; mapping calls {} waiting p99 {:.2} most {:.2} ms",
+            batches.load(Ordering::Relaxed) as f64 / seconds as f64,
+            bytes.load(Ordering::Relaxed) as f64 / seconds as f64 / 1e6,
+            at(500),
+            at(990),
+            l.last().copied().unwrap_or(0) as f64 / 1e3,
+            key("request_ms_p50"),
+            key("request_ms_p99"),
+            key("start_wait_ms_p99"),
+            key("reading_ms"),
+            key("inflating_ms"),
+            key("landing_ms"),
+            maps.load(Ordering::Relaxed) * 2,
+            key("map_lock_wait_ms_p99"),
+            key("map_lock_wait_ms_most"),
+        );
+    }
+
     /// Every way of reading a file gives its bytes, also past its end.
     #[test]
     fn every_way_of_reading_gives_the_same_bytes() {
@@ -2270,7 +2765,7 @@ mod tests {
         let array = status_array(2).cast::<Instance<StatusArray>>();
         let status = |index| {
             add_ref_instance(array);
-            Command::Status(Status { array, index, enqueued: 0 })
+            Command::Status(Status { array, index, enqueued: 0, submitted_us: 0 })
         };
         read(&mut l, 0, 0, 16);
         read(&mut l, 0, 0, 16);

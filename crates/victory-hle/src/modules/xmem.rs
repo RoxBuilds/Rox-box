@@ -1282,7 +1282,10 @@ fn counted<T>(call: Call, f: impl FnOnce() -> T) -> T {
     done
 }
 
-/// Counts a mapping call when dropped.
+/// Counts a mapping call when dropped: for the streaming log while it is
+/// on, and always for the streaming meter (`dstorage::meter`; the title's
+/// streaming thread makes these calls before each submit, and run 19 could
+/// not tell how long they waited for the runtime's locks).
 struct Costed {
     started: std::time::Instant,
     /// `None`: a copy of mappings.
@@ -1292,7 +1295,7 @@ struct Costed {
 
 impl Costed {
     fn begin(pages: Option<usize>) -> Option<Costed> {
-        super::dstorage::stream_log::on().then(|| Costed { started: std::time::Instant::now(), pages, waited: 0 })
+        Some(Costed { started: std::time::Instant::now(), pages, waited: 0 })
     }
 }
 
@@ -1304,6 +1307,7 @@ impl Drop for Costed {
             MAPPING[6].fetch_add(ns, Ordering::Relaxed);
             return;
         };
+        super::dstorage::meter::mapping_call(pages, ns / 1000, self.waited / 1000);
         for (i, n) in [1, pages as u64, ns].into_iter().enumerate() {
             MAPPING[i].fetch_add(n, Ordering::Relaxed);
         }

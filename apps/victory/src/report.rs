@@ -107,6 +107,7 @@ const SECTIONS: &[&str] = &[
     "memory.map",
     "memory.map.peak",
     "textures",
+    "streaming",
     "unimplemented",
     "selftest",
     "selftest.switches",

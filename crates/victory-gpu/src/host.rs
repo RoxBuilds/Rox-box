@@ -497,6 +497,24 @@ fn note_wait(kind: NewMemory, which: usize, us: u64) {
     WAITS_BY[kind as usize][which * 2 + 1].fetch_add(us, Ordering::Relaxed);
 }
 
+/// The waits of [`resident`] (`which` 0) or [`mapped`] (1) by kind now, as
+/// times and microseconds, in [`NewMemory::ALL`]'s order (for the line of a
+/// long frame, `runreport::long_frame`).
+pub(crate) fn waits_now(which: usize) -> [[u64; 2]; NewMemory::ALL.len()] {
+    std::array::from_fn(|kind| {
+        let at = &WAITS_BY[kind];
+        [at[which * 2].load(Ordering::Relaxed), at[which * 2 + 1].load(Ordering::Relaxed)]
+    })
+}
+
+/// The kinds [`waits_now`] gives.
+pub(crate) const NEW_MEMORY_KINDS: usize = NewMemory::ALL.len();
+
+/// The name of the kind at `i` of [`waits_now`].
+pub(crate) fn wait_kind(i: usize) -> &'static str {
+    NewMemory::ALL[i].name()
+}
+
 /// The waits of `which` ([`note_wait`]) by kind, for a line: those there
 /// were, as "kind times in ms".
 fn waits_by(which: usize) -> String {

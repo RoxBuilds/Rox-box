@@ -57,7 +57,104 @@ pub(crate) fn left_out(pipeline: usize) {
 
 /// A present, with the draws and dispatches run on the host so far.
 pub(crate) fn presented() {
+    long_frame();
     report::present(crate::draw::drawn(), crate::draw::dispatched());
+}
+
+/// What else is to be said of a frame when it ends, by code outside this
+/// crate (the runtime's streaming meter): called at every present with
+/// whether the frame was long ([`long_frame`]), it keeps its own figures
+/// of the frame and gives its text only for a long one.
+pub type PresentHook = fn(bool) -> Option<String>;
+
+static PRESENT_HOOKS: std::sync::Mutex<Vec<PresentHook>> = std::sync::Mutex::new(Vec::new());
+
+/// Adds `hook` to those called at every present ([`PresentHook`]).
+pub fn on_present(hook: PresentHook) {
+    let mut hooks = PRESENT_HOOKS.lock().unwrap_or_else(|e| e.into_inner());
+    if !hooks.contains(&hook) {
+        hooks.push(hook);
+    }
+}
+
+/// A frame at least this long gets a line of what happened in it
+/// (`VICTORY_LONG_FRAME_MS`, 250 unless set; 0: no line). Run 19 had 107
+/// frames past 250 ms and nothing in the log to tell their causes apart
+/// but once-a-second meters: this line names, for the frame itself, the
+/// title's submissions in it, the waits for new memory (by kind) and for it
+/// to be mapped, the host pipelines made or loaded, and what the runtime
+/// adds (its streaming).
+fn long_frame_us() -> u64 {
+    static US: OnceLock<u64> = OnceLock::new();
+    *US.get_or_init(|| {
+        std::env::var("VICTORY_LONG_FRAME_MS").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(250) * 1000
+    })
+}
+
+/// The figures of [`long_frame`], at a present: the title's submissions,
+/// the waits for new memory to be mapped (times, microseconds), the host
+/// pipelines made and loaded, then by kind the waits for new memory to be
+/// made resident (times, microseconds).
+const FRAME_FIGURES: usize = 5 + 2 * crate::host::NEW_MEMORY_KINDS;
+
+fn frame_figures() -> [u64; FRAME_FIGURES] {
+    let resident = crate::host::waits_now(0);
+    let (made, loaded) = crate::pipeline::host_counts();
+    let fixed = [
+        report::stat_now(Stat::Submissions),
+        crate::host::MAPPED[0].load(Relaxed),
+        crate::host::MAPPED[1].load(Relaxed),
+        made,
+        loaded,
+    ];
+    std::array::from_fn(|i| if i < 5 { fixed[i] } else { resident[(i - 5) / 2][(i - 5) % 2] })
+}
+
+/// Ends a frame: its figures are kept, and a long one ([`long_frame_us`])
+/// gets its line.
+fn long_frame() {
+    static CLOCK: OnceLock<std::time::Instant> = OnceLock::new();
+    static LAST_US: AtomicU64 = AtomicU64::new(0);
+    static AT: std::sync::Mutex<Option<[u64; FRAME_FIGURES]>> = std::sync::Mutex::new(None);
+    let threshold = long_frame_us();
+    if threshold == 0 {
+        return;
+    }
+    let now = CLOCK.get_or_init(std::time::Instant::now).elapsed().as_micros() as u64 + 1;
+    let last = LAST_US.swap(now, Relaxed);
+    let frame_us = now.saturating_sub(last);
+    let long = last != 0 && frame_us >= threshold;
+    let figures = frame_figures();
+    let before = AT.lock().unwrap_or_else(|e| e.into_inner()).replace(figures);
+    let notes: Vec<String> = {
+        let hooks = PRESENT_HOOKS.lock().unwrap_or_else(|e| e.into_inner());
+        hooks.iter().filter_map(|hook| hook(long)).collect()
+    };
+    let (true, Some(before)) = (long, before) else { return };
+    let d: [u64; FRAME_FIGURES] = std::array::from_fn(|i| figures[i].saturating_sub(before[i]));
+    let (mut times, mut us) = (0, 0);
+    let kinds: Vec<String> = (0..crate::host::NEW_MEMORY_KINDS)
+        .filter_map(|k| {
+            let (n, wait) = (d[5 + 2 * k], d[5 + 2 * k + 1]);
+            times += n;
+            us += wait;
+            (n > 0).then(|| format!("{} {n} in {:.0} ms", crate::host::wait_kind(k), wait as f64 / 1e3))
+        })
+        .collect();
+    tracing::info!(
+        "a long frame (VICTORY_LONG_FRAME_MS): {:.0} ms; in it {} submissions of the title's, new memory waited for {} times in {:.0} ms ({}), \
+         to be mapped {} times in {:.0} ms, host pipelines made {} and loaded {}; {}",
+        frame_us as f64 / 1e3,
+        d[0],
+        times,
+        us as f64 / 1e3,
+        if kinds.is_empty() { "none".to_string() } else { kinds.join(", ") },
+        d[1],
+        d[2] as f64 / 1e3,
+        d[3],
+        d[4],
+        notes.join("; ")
+    );
 }
 
 /// Video memory now, from the budget governor's look (`[budget, used]` of
